@@ -89,10 +89,15 @@ describe("SettingsWindow and updater integration", () => {
     await app.press("id:btn-toggle-hotkey-occupied");
     expect(app.shows("id:settings-hotkey-recorder-error")).toBe(false);
 
-    // Reset Drawer hotkey to Windows default ("alt+shift+v")
-    await app.press("id:settings-hotkey-recorder-reset");
+    // Reset Drawer hotkey to Windows default ("alt+shift+v").
+    // Host-dependent: the Rust engine seeds its own per-host default (e.g. "Alt+Shift+V" on a
+    // Windows host), in which case Reset is correctly disabled already. Only press it when enabled.
+    // (The enabled Reset path is exercised with real key recording in the Linux test below.)
+    if (app.enabled("id:settings-hotkey-recorder-reset")) {
+      await app.press("id:settings-hotkey-recorder-reset");
+    }
     await app.waitUntil(() =>
-      app.texts().some((line) => line.includes("Hotkey:alt+shift+v")),
+      app.texts().some((line) => line.toLowerCase().includes("|hotkey:alt+shift+v|")),
     );
     expect(app.enabled("id:settings-hotkey-recorder-reset")).toBe(false);
 
@@ -593,14 +598,19 @@ describe("SettingsWindow and updater integration", () => {
 
     await app.waitFor("id:settings-panel-general");
 
-    // Reset both shortcuts to platform defaults first so conflict check matches "ctrl+shift+s"
-    await app.press("id:settings-hotkey-recorder-reset");
+    // Record stack hotkey as "ctrl+shift+s" so the conflict check is independent of host engine defaults
+    // (the engine default may already be "Ctrl+Shift+S", which leaves Reset disabled).
+    await app.press("id:settings-stack-hotkey-recorder");
     await app.waitUntil(() =>
-      app.texts().some((line) => line.includes("Hotkey:alt+shift+v")),
+      app.texts().some((line) => line.includes("RecordingShortcut:true")),
     );
-    await app.press("id:settings-stack-hotkey-recorder-reset");
-    await app.waitUntil(() =>
-      app.texts().some((line) => line.includes("StackHotkey:ctrl+shift+s")),
+    await app.keyboard.press("ctrl+shift+s");
+    await app.waitUntil(
+      () =>
+        app
+          .texts()
+          .some((line) => line.toLowerCase().includes("stackhotkey:ctrl+shift+s")) &&
+        app.texts().some((line) => line.includes("RecordingShortcut:false")),
     );
 
     // Conflict check: pressing stack_hotkey ("ctrl+shift+s") on drawer hotkey shows conflict error
@@ -632,6 +642,14 @@ describe("SettingsWindow and updater integration", () => {
         app.texts().some((line) => line.includes("StackHotkey:ctrl+alt+s")) &&
         app.texts().some((line) => line.includes("RecordingShortcut:false")),
     );
+
+    // Reset is enabled for a non-default shortcut and restores the platform default
+    expect(app.enabled("id:settings-stack-hotkey-recorder-reset")).toBe(true);
+    await app.press("id:settings-stack-hotkey-recorder-reset");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("StackHotkey:ctrl+shift+s")),
+    );
+    expect(app.enabled("id:settings-stack-hotkey-recorder-reset")).toBe(false);
 
     // Open SettingsWindow: Escape cancels recording without closing SettingsWindow
     await app.press("id:btn-open-settings-window");
