@@ -6,6 +6,7 @@ mod media;
 mod model;
 mod platform;
 mod stack;
+mod sync;
 
 use std::{
     path::{Path, PathBuf},
@@ -26,17 +27,18 @@ use crate::{
         classify_files, classify_text_and_html, decode_base64, derive_app_accent, encode_base64,
         sha256_hex,
     },
-    db::{Database, now_ms},
+    db::{Database, normalize_s3_config, now_ms},
     media::MediaStore,
     model::{
         AppSettings, ClipItem, ClipMetadata, ClipType, IngestClipInput, NewClipRecord, PasteResult,
-        PasteStackState, QueryParams, QueryResult,
+        PasteStackState, QueryParams, QueryResult, SaveS3ConfigInput, SyncStatus,
     },
     platform::{
         ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, WatcherHandle, create_backend,
         should_skip_snapshot,
     },
     stack::PasteStack,
+    sync::credentials::{CredentialStore, ENCRYPTION_PASSPHRASE, SECRET_ACCESS_KEY},
 };
 
 const APP_DATA_ID: &str = "dev.apaste.app";
@@ -92,15 +94,48 @@ pub struct EngineState {
     stack: Mutex<PasteStack>,
     backend: Box<dyn PlatformBackend>,
     revision: Arc<AtomicU64>,
+    publish_global_revision: bool,
     watcher: Mutex<Option<WatcherRuntime>>,
+    credentials: CredentialStore,
+    sync_in_progress: AtomicBool,
+    sync_status: Mutex<SyncStatus>,
 }
 
 impl EngineState {
+    #[cfg(test)]
     fn open(data_dir: PathBuf, revision: Arc<AtomicU64>) -> Result<Arc<Self>, String> {
+        Self::open_inner(data_dir, revision, false, false)
+    }
+
+    fn open_with_keychain(
+        data_dir: PathBuf,
+        revision: Arc<AtomicU64>,
+        use_os_keychain: bool,
+    ) -> Result<Arc<Self>, String> {
+        Self::open_inner(data_dir, revision, use_os_keychain, true)
+    }
+
+    fn open_inner(
+        data_dir: PathBuf,
+        revision: Arc<AtomicU64>,
+        use_os_keychain: bool,
+        publish_global_revision: bool,
+    ) -> Result<Arc<Self>, String> {
         let db_path = data_dir.join("apaste.sqlite3");
         let db = Database::open(&db_path).map_err(|e| e.to_string())?;
         let media = MediaStore::open(&data_dir).map_err(|e| e.to_string())?;
         let backend = create_backend();
+        let credentials = CredentialStore::new(&data_dir, use_os_keychain);
+
+        let mut initial_sync_status = db
+            .get_sync_meta(sync::META_SYNC_STATUS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<SyncStatus>(&raw).ok())
+            .unwrap_or_default();
+        if initial_sync_status.state == "syncing" {
+            initial_sync_status.state = "idle".to_owned();
+        }
 
         let state = Arc::new(Self {
             data_dir,
@@ -109,7 +144,11 @@ impl EngineState {
             stack: Mutex::new(PasteStack::new()),
             backend,
             revision,
+            publish_global_revision,
             watcher: Mutex::new(None),
+            credentials,
+            sync_in_progress: AtomicBool::new(false),
+            sync_status: Mutex::new(initial_sync_status),
         });
 
         let settings = state.db.get_settings().map_err(|e| e.to_string())?;
@@ -127,7 +166,9 @@ impl EngineState {
 
     fn bump_revision(&self) -> u64 {
         let next = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        GLOBAL_REVISION.store(next, Ordering::SeqCst);
+        if self.publish_global_revision {
+            GLOBAL_REVISION.store(next, Ordering::SeqCst);
+        }
         next
     }
 
@@ -507,6 +548,13 @@ fn engine_cell() -> &'static RwLock<Option<Arc<EngineState>>> {
 }
 
 fn init_global_engine(data_dir: Option<String>) -> Result<Arc<EngineState>, String> {
+    let has_custom_dir = data_dir
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || std::env::var_os("APASTE_DATA_DIR").is_some_and(|v| !v.is_empty());
+    let use_os_keychain = cfg!(not(test)) && !has_custom_dir;
+
     let dir = data_dir
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -526,7 +574,7 @@ fn init_global_engine(data_dir: Option<String>) -> Result<Arc<EngineState>, Stri
     let rev = Arc::new(AtomicU64::new(
         GLOBAL_REVISION.load(Ordering::Acquire).max(1),
     ));
-    let state = EngineState::open(dir, rev)?;
+    let state = EngineState::open_with_keychain(dir, rev, use_os_keychain)?;
     state.bump_revision();
 
     let mut guard = cell
@@ -555,7 +603,9 @@ fn get_or_init_engine() -> Result<Arc<EngineState>, String> {
     let rev = Arc::new(AtomicU64::new(
         GLOBAL_REVISION.load(Ordering::Acquire).max(1),
     ));
-    let state = EngineState::open(resolve_default_data_dir(), rev)?;
+    let use_os_keychain =
+        cfg!(not(test)) && !std::env::var_os("APASTE_DATA_DIR").is_some_and(|v| !v.is_empty());
+    let state = EngineState::open_with_keychain(resolve_default_data_dir(), rev, use_os_keychain)?;
     *guard = Some(Arc::clone(&state));
     Ok(state)
 }
@@ -1246,6 +1296,131 @@ impl APasteEngine {
         })
         .await
     }
+
+    /// Returns persisted `S3Config` JSON with `has_secret_key` / `has_passphrase` indicators (never raw secrets).
+    pub async fn get_s3_config() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let mut cfg = state.db.get_s3_config().map_err(|e| e.to_string())?;
+            cfg.has_secret_key = state.credentials.has(SECRET_ACCESS_KEY)?;
+            cfg.has_passphrase = state.credentials.has(ENCRYPTION_PASSPHRASE)?;
+            serde_json::to_string(&cfg).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Persists S3 sync settings and securely updates secret credentials, returning normalized `S3Config` JSON.
+    pub async fn save_s3_config(config_json: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let input: SaveS3ConfigInput = serde_json::from_str(&config_json)
+                .map_err(|e| format!("invalid S3 config JSON: {e}"))?;
+
+            let prev_cfg = state.db.get_s3_config().map_err(|e| e.to_string())?;
+
+            if input.clear_secret_key == Some(true) {
+                state.credentials.delete(SECRET_ACCESS_KEY)?;
+            } else if let Some(secret) = input
+                .secret_access_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.credentials.set(SECRET_ACCESS_KEY, secret)?;
+            }
+
+            if input.clear_passphrase == Some(true) {
+                state.credentials.delete(ENCRYPTION_PASSPHRASE)?;
+            } else if let Some(pass) = input
+                .encryption_passphrase
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                state.credentials.set(ENCRYPTION_PASSPHRASE, pass)?;
+            }
+
+            let mut saved = state
+                .db
+                .save_s3_config(&input.to_s3_config())
+                .map_err(|e| e.to_string())?;
+
+            let target_changed = prev_cfg.endpoint != saved.endpoint
+                || prev_cfg.bucket != saved.bucket
+                || prev_cfg.prefix != saved.prefix;
+            let encryption_enabled_now = !prev_cfg.encryption_enabled && saved.encryption_enabled;
+            let images_enabled_now = !prev_cfg.sync_images && saved.sync_images;
+
+            if target_changed || encryption_enabled_now || images_enabled_now {
+                let _ = state.db.delete_sync_meta(sync::META_LAST_PUSH_MS);
+                let _ = state.db.delete_sync_meta(sync::META_REMOTE_CACHE);
+            }
+            if target_changed || encryption_enabled_now {
+                let _ = state.db.clear_uploaded_blobs();
+            }
+
+            saved.has_secret_key = state.credentials.has(SECRET_ACCESS_KEY)?;
+            saved.has_passphrase = state.credentials.has(ENCRYPTION_PASSPHRASE)?;
+            state.bump_revision();
+            serde_json::to_string(&saved).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Tests connectivity and credentials against the supplied (or saved) S3 config, returning `S3TestResult` JSON.
+    pub async fn test_s3_connection(config_json: Option<String>) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let (cfg, secret_key) = match config_json.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => {
+                    let input: SaveS3ConfigInput = serde_json::from_str(raw)
+                        .map_err(|e| format!("invalid S3 config JSON: {e}"))?;
+                    let normalized = normalize_s3_config(&input.to_s3_config());
+                    let secret = match input
+                        .secret_access_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(s) => Some(s.to_owned()),
+                        None => state.credentials.get(SECRET_ACCESS_KEY)?,
+                    };
+                    (normalized, secret)
+                }
+                _ => {
+                    let saved = state.db.get_s3_config().map_err(|e| e.to_string())?;
+                    let secret = state.credentials.get(SECRET_ACCESS_KEY)?;
+                    (saved, secret)
+                }
+            };
+            let result = sync::test_connection(&cfg, secret_key.as_deref());
+            serde_json::to_string(&result).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Runs an immediate S3 pull + push sync cycle off the UI thread and returns `SyncStatus` JSON.
+    pub async fn sync_now() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let status = sync::sync_now(&state)?;
+            serde_json::to_string(&status).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Returns the current `SyncStatus` JSON.
+    pub async fn get_sync_status() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let status = state
+                .sync_status
+                .lock()
+                .map_err(|_| "sync status lock poisoned".to_owned())?
+                .clone();
+            serde_json::to_string(&status).map_err(|e| e.to_string())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -1416,6 +1591,68 @@ mod tests {
             .unwrap();
         let saved: AppSettings = serde_json::from_str(&saved_json).unwrap();
         assert_eq!(saved.theme, "dark");
+
+        // S3 config, secret isolation, test_s3_connection, sync_status roundtrip
+        let initial_s3_json = APasteEngine::get_s3_config().await.unwrap();
+        let initial_s3: crate::model::S3Config = serde_json::from_str(&initial_s3_json).unwrap();
+        assert!(!initial_s3.enabled);
+        assert!(!initial_s3.has_secret_key);
+        assert!(!initial_s3.has_passphrase);
+
+        let save_payload = r#"{
+            "enabled": false,
+            "endpoint": "https://s3.example.com/",
+            "region": "auto",
+            "bucket": "apaste-test",
+            "prefix": "/clips",
+            "accessKeyId": "AKIA_DEMO",
+            "forcePathStyle": true,
+            "autoSyncIntervalMins": 15,
+            "syncOnCapture": true,
+            "syncImages": true,
+            "maxBlobMb": 12,
+            "encryptionEnabled": true,
+            "secretAccessKey": "super-secret-dont-leak",
+            "encryptionPassphrase": "e2e-passphrase-dont-leak"
+        }"#;
+        let saved_s3_json = APasteEngine::save_s3_config(save_payload.to_owned())
+            .await
+            .unwrap();
+        assert!(!saved_s3_json.contains("super-secret-dont-leak"));
+        assert!(!saved_s3_json.contains("e2e-passphrase-dont-leak"));
+        let saved_s3: crate::model::S3Config = serde_json::from_str(&saved_s3_json).unwrap();
+        assert_eq!(saved_s3.endpoint, "https://s3.example.com");
+        assert_eq!(saved_s3.prefix, "clips/");
+        assert_eq!(saved_s3.access_key_id, "AKIA_DEMO");
+        assert_eq!(saved_s3.auto_sync_interval_mins, 15);
+        assert!(saved_s3.sync_on_capture);
+        assert!(saved_s3.has_secret_key);
+        assert!(saved_s3.has_passphrase);
+
+        // Clearing secret & passphrase works
+        let cleared_s3_json = APasteEngine::save_s3_config(
+            r#"{"clearSecretKey":true,"clearPassphrase":true}"#.to_owned(),
+        )
+        .await
+        .unwrap();
+        let cleared_s3: crate::model::S3Config = serde_json::from_str(&cleared_s3_json).unwrap();
+        assert!(!cleared_s3.has_secret_key);
+        assert!(!cleared_s3.has_passphrase);
+
+        let sync_status_json = APasteEngine::get_sync_status().await.unwrap();
+        let sync_status: SyncStatus = serde_json::from_str(&sync_status_json).unwrap();
+        assert_eq!(sync_status.state, "idle");
+
+        // Missing secret returns structured S3TestResult { ok: false, ... }
+        let test_res_json = APasteEngine::test_s3_connection(None).await.unwrap();
+        let test_res: crate::model::S3TestResult = serde_json::from_str(&test_res_json).unwrap();
+        assert!(!test_res.ok);
+
+        // Disabled sync_now returns error and updates sync_status to "error"
+        assert!(APasteEngine::sync_now().await.is_err());
+        let err_status_json = APasteEngine::get_sync_status().await.unwrap();
+        let err_status: SyncStatus = serde_json::from_str(&err_status_json).unwrap();
+        assert_eq!(err_status.state, "error");
 
         // Clean shutdown of any state before tempdir drops
         let _ = APasteEngine::stop_watcher().await.unwrap();

@@ -4,6 +4,7 @@ import type {
   AppSettings,
   IgnoredApp,
   PermissionStatus,
+  ShortcutRegistrationStatus,
   ThemePreference,
   UpdateChannel,
   UpdateState,
@@ -56,6 +57,11 @@ const _appSettings = signal<AppSettings>(createDefaultSettings());
 const _ignoredApps = signal<IgnoredApp[]>([]);
 const _permissionStatus = signal<PermissionStatus>(createDefaultPermissionStatus());
 const _updateState = signal<UpdateState>(createDefaultUpdateState());
+const _recordingShortcut = signal<boolean>(false);
+const _shortcutRegistration = signal<ShortcutRegistrationStatus>({
+  hotkeyOk: true,
+  stackHotkeyOk: true,
+});
 
 function normalizeTheme(value: unknown): ThemePreference {
   if (typeof value === "string") {
@@ -153,6 +159,16 @@ export function permissionStatus(): PermissionStatus {
 /** Current auto-update check/download status. */
 export function updateState(): UpdateState {
   return _updateState();
+}
+
+/** Whether a shortcut recorder input is currently capturing keystrokes. */
+export function isRecordingShortcut(): boolean {
+  return _recordingShortcut();
+}
+
+/** Current OS global shortcut registration status for Drawer and Paste Stack hotkeys. */
+export function shortcutRegistrationStatus(): ShortcutRegistrationStatus {
+  return _shortcutRegistration();
 }
 
 // ============================================================================
@@ -313,4 +329,20 @@ export async function requestAccessibilityPermission(): Promise<boolean> {
 /** Updates reactive auto-updater status in memory for the Settings Updates tab. */
 export function setUpdateState(next: Partial<UpdateState>): void {
   _updateState.update((prev) => ({ ...prev, ...next }));
+}
+
+/** Sets whether shortcut recording is active so global shortcuts and Esc closing can pause. */
+export function setRecordingShortcut(active: boolean): void {
+  _recordingShortcut.set(active);
+}
+
+/** Updates OS global shortcut registration health for a specific hotkey field. */
+export function setShortcutRegistrationStatus(
+  field: "hotkey" | "stack_hotkey",
+  ok: boolean,
+): void {
+  _shortcutRegistration.update((prev) => ({
+    ...prev,
+    ...(field === "hotkey" ? { hotkeyOk: ok } : { stackHotkeyOk: ok }),
+  }));
 }

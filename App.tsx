@@ -16,12 +16,16 @@ import {
   initEngine,
   isDrawerOpen,
   isPasteStackEnabled,
+  isRecordingShortcut,
   openDrawer,
   openSettings,
   pasteNextFromStack,
   pasteStackCount,
+  s3Config,
+  setShortcutRegistrationStatus,
   syncIfRevisionChanged,
   togglePasteStack,
+  triggerSyncNow,
 } from "./src/store";
 import { DrawerWindow } from "./src/windows/DrawerWindow";
 import { SettingsWindow } from "./src/windows/SettingsWindow";
@@ -68,6 +72,20 @@ export function App() {
 
   effect(() => {
     setColorScheme(appSettings().theme);
+  });
+
+  effect(() => {
+    const cfg = s3Config();
+    if (!cfg.enabled || cfg.auto_sync_interval_mins <= 0) {
+      return;
+    }
+    const intervalMs = cfg.auto_sync_interval_mins * 60_000;
+    const timer = setInterval(() => {
+      if (!disposed) {
+        void triggerSyncNow();
+      }
+    }, intervalMs);
+    cleanup(() => clearInterval(timer));
   });
 
   async function captureTargetAndOpenDrawer(): Promise<void> {
@@ -131,6 +149,12 @@ export function App() {
               void togglePasteStack();
             },
           },
+          s3Config().enabled && {
+            label: t("tray.syncNow"),
+            onSelect: () => {
+              void triggerSyncNow();
+            },
+          },
           {
             label: t("common.settings"),
             onSelect: () => {
@@ -161,11 +185,15 @@ export function App() {
 
     const registerReactiveShortcut = (
       getShortcut: () => string,
+      field: "hotkey" | "stack_hotkey",
       onTrigger: () => void,
     ) => {
       effect(() => {
         const shortcut = getShortcut().trim();
         if (!shortcut) {
+          if (!isRecordingShortcut()) {
+            setShortcutRegistrationStatus(field, true);
+          }
           return;
         }
 
@@ -181,9 +209,12 @@ export function App() {
               return;
             }
             registered = ok;
+            setShortcutRegistrationStatus(field, ok);
           })
           .catch(() => {
-            // Ignore invalid or unavailable global shortcuts.
+            if (active) {
+              setShortcutRegistrationStatus(field, false);
+            }
           });
 
         cleanup(() => {
@@ -195,18 +226,23 @@ export function App() {
       });
     };
 
-    const drawerShortcut = computed(() => appSettings().hotkey.trim());
+    const drawerShortcut = computed(() =>
+      isRecordingShortcut() ? "" : appSettings().hotkey.trim(),
+    );
     const stackShortcut = computed(() => {
+      if (isRecordingShortcut()) {
+        return "";
+      }
       const stackKey = appSettings().stack_hotkey.trim();
       const drawerKey = drawerShortcut().toLowerCase();
       return stackKey.toLowerCase() === drawerKey ? "" : stackKey;
     });
 
-    registerReactiveShortcut(drawerShortcut, () => {
+    registerReactiveShortcut(drawerShortcut, "hotkey", () => {
       void handleToggleDrawer();
     });
 
-    registerReactiveShortcut(stackShortcut, () => {
+    registerReactiveShortcut(stackShortcut, "stack_hotkey", () => {
       void handleStackHotkey();
     });
 

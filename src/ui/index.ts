@@ -21,3 +21,14 @@ export type { DialogProps } from "./Dialog";
 
 export { EmptyState } from "./EmptyState";
 export type { EmptyStateProps } from "./EmptyState";
+
+export {
+  ShortcutRecorder,
+  formatShortcutDisplay,
+  normalizeKeyEvent,
+} from "./ShortcutRecorder";
+export type {
+  NormalizedKeyResult,
+  ShortcutInvalidReason,
+  ShortcutRecorderProps,
+} from "./ShortcutRecorder";

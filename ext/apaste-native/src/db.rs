@@ -15,7 +15,7 @@ use crate::{
     classifier::{classify_text_and_html, derive_app_accent, sha256_hex},
     model::{
         AppSettings, ClipItem, ClipMetadata, ClipType, IgnoredApp, NewClipRecord, Pinboard,
-        QueryParams,
+        QueryParams, S3Config,
     },
 };
 
@@ -33,6 +33,7 @@ const DEFAULT_IGNORED_APPS: &[(&str, &str)] = &[
 
 const SEED_IGNORED_APPS_KEY: &str = "_seeded_ignored_apps";
 const SETTINGS_KEY: &str = "app_settings";
+const S3_CONFIG_KEY: &str = "s3_config";
 
 /// Errors returned by the database layer.
 #[derive(Debug, Error)]
@@ -120,6 +121,16 @@ impl Database {
             apply_migration_v1(&tx)?;
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                params![now_ms()],
+            )?;
+            tx.commit()?;
+        }
+
+        if current_version < 2 {
+            let tx = conn.transaction()?;
+            apply_migration_v2(&tx)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
                 params![now_ms()],
             )?;
             tx.commit()?;
@@ -236,7 +247,7 @@ impl Database {
             let pb = raw_pinboard.trim();
             if !pb.is_empty() {
                 clauses.push(format!(
-                    "EXISTS (SELECT 1 FROM pinboard_items pi WHERE pi.clip_id = c.id AND pi.pinboard_id = ?{})",
+                    "EXISTS (SELECT 1 FROM pinboard_items pi JOIN pinboards p ON p.id = pi.pinboard_id WHERE pi.clip_id = c.id AND pi.pinboard_id = ?{} AND p.deleted_at IS NULL)",
                     sql_params.len() + 1
                 ));
                 sql_params.push(Value::Text(pb.to_owned()));
@@ -341,10 +352,21 @@ impl Database {
         Ok(out)
     }
 
-    /// Deletes a clipboard item by ID. Returns `true` if a row was removed.
+    /// Soft-deletes a clipboard item by ID so deletions propagate across synced devices.
+    ///
+    /// Returns `true` if an active row was marked deleted.
     pub fn delete_item(&self, id: &str) -> Result<bool, DbError> {
         let conn = self.lock_conn()?;
-        let affected = conn.execute("DELETE FROM clip_items WHERE id = ?1", params![id])?;
+        let now = now_ms();
+        let affected = conn.execute(
+            "
+            UPDATE clip_items
+            SET deleted_at = MAX(updated_at + 1, ?1),
+                updated_at = MAX(updated_at + 1, ?1)
+            WHERE id = ?2 AND deleted_at IS NULL
+            ",
+            params![now, id],
+        )?;
         Ok(affected > 0)
     }
 
@@ -356,7 +378,12 @@ impl Database {
         }
         let conn = self.lock_conn()?;
         let affected = conn.execute(
-            "UPDATE clip_items SET title = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+            "
+            UPDATE clip_items
+            SET title = ?1,
+                updated_at = MAX(updated_at + 1, ?2)
+            WHERE id = ?3 AND deleted_at IS NULL
+            ",
             params![trimmed, now_ms(), id],
         )?;
         if affected == 0 {
@@ -411,7 +438,7 @@ impl Database {
                 rich_content = ?4,
                 content_hash = ?5,
                 metadata_json = ?6,
-                updated_at = ?7
+                updated_at = MAX(updated_at + 1, ?7)
             WHERE id = ?8 AND deleted_at IS NULL
             ",
             params![
@@ -435,10 +462,11 @@ impl Database {
         let affected = conn.execute(
             "
             UPDATE clip_items
-            SET is_pinned = CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END
-            WHERE id = ?1 AND deleted_at IS NULL
+            SET is_pinned = CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END,
+                updated_at = MAX(updated_at + 1, ?1)
+            WHERE id = ?2 AND deleted_at IS NULL
             ",
-            params![id],
+            params![now_ms(), id],
         )?;
         if affected == 0 {
             return Err(DbError::NotFound(format!("clip item {id}")));
@@ -472,7 +500,8 @@ impl Database {
             conn.execute(
                 "
                 DELETE FROM clip_items
-                WHERE is_pinned = 0
+                WHERE deleted_at IS NULL
+                  AND is_pinned = 0
                   AND id NOT IN (SELECT clip_id FROM pinboard_items)
                 ",
                 [],
@@ -561,13 +590,13 @@ impl Database {
         Ok(set)
     }
 
-    /// Lists all pinboards ordered by `sort_order`, `created_at`.
+    /// Lists all active pinboards ordered by `sort_order`, `created_at`.
     pub fn list_pinboards(&self) -> Result<Vec<Pinboard>, DbError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "
             SELECT
-                p.id, p.name, p.color, p.sort_order, p.created_at,
+                p.id, p.name, p.color, p.sort_order, p.created_at, p.updated_at, p.deleted_at,
                 (
                     SELECT COUNT(*)
                     FROM pinboard_items pi
@@ -575,6 +604,7 @@ impl Database {
                     WHERE pi.pinboard_id = p.id AND c.deleted_at IS NULL
                 ) AS item_count
             FROM pinboards p
+            WHERE p.deleted_at IS NULL
             ORDER BY p.sort_order ASC, p.created_at ASC
             ",
         )?;
@@ -603,14 +633,14 @@ impl Database {
 
         let conn = self.lock_conn()?;
         let next_order: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pinboards",
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pinboards WHERE deleted_at IS NULL",
             [],
             |row| row.get(0),
         )?;
         conn.execute(
             "
-            INSERT INTO pinboards (id, name, color, sort_order, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5)
+            INSERT INTO pinboards (id, name, color, sort_order, created_at, updated_at, deleted_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL)
             ",
             params![id, trimmed, chosen_color, next_order, created_at],
         )?;
@@ -648,50 +678,108 @@ impl Database {
         let next_order = sort_order.unwrap_or(existing.sort_order);
 
         conn.execute(
-            "UPDATE pinboards SET name = ?1, color = ?2, sort_order = ?3 WHERE id = ?4",
-            params![next_name, next_color, next_order, id],
+            "
+            UPDATE pinboards
+            SET name = ?1,
+                color = ?2,
+                sort_order = ?3,
+                updated_at = MAX(updated_at + 1, ?4)
+            WHERE id = ?5 AND deleted_at IS NULL
+            ",
+            params![next_name, next_color, next_order, now_ms(), id],
         )?;
         fetch_pinboard_by_id(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("pinboard {id}")))
     }
 
-    /// Deletes a pinboard by ID (associations cascade cleanly).
+    /// Soft-deletes a pinboard by ID and removes its clip associations.
     pub fn delete_pinboard(&self, id: &str) -> Result<bool, DbError> {
-        let conn = self.lock_conn()?;
-        let affected = conn.execute("DELETE FROM pinboards WHERE id = ?1", params![id])?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let affected = tx.execute(
+            "
+            UPDATE pinboards
+            SET deleted_at = MAX(updated_at + 1, ?1),
+                updated_at = MAX(updated_at + 1, ?1)
+            WHERE id = ?2 AND deleted_at IS NULL
+            ",
+            params![now, id],
+        )?;
+        if affected > 0 {
+            tx.execute(
+                "
+                UPDATE clip_items
+                SET updated_at = MAX(updated_at + 1, ?1)
+                WHERE id IN (SELECT clip_id FROM pinboard_items WHERE pinboard_id = ?2)
+                  AND deleted_at IS NULL
+                ",
+                params![now, id],
+            )?;
+            tx.execute(
+                "DELETE FROM pinboard_items WHERE pinboard_id = ?1",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
         Ok(affected > 0)
     }
 
     /// Assigns a clip item to a pinboard (idempotent).
     pub fn assign_pinboard(&self, clip_id: &str, pinboard_id: &str) -> Result<bool, DbError> {
-        let conn = self.lock_conn()?;
-        if fetch_item_by_id(&conn, clip_id)?.is_none() {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if fetch_item_by_id(&tx, clip_id)?.is_none() {
             return Err(DbError::NotFound(format!("clip item {clip_id}")));
         }
-        if fetch_pinboard_by_id(&conn, pinboard_id)?.is_none() {
+        if fetch_pinboard_by_id(&tx, pinboard_id)?.is_none() {
             return Err(DbError::NotFound(format!("pinboard {pinboard_id}")));
         }
-        let next_order: i64 = conn.query_row(
+        let next_order: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pinboard_items WHERE pinboard_id = ?1",
             params![pinboard_id],
             |row| row.get(0),
         )?;
-        let affected = conn.execute(
+        let now = now_ms();
+        let affected = tx.execute(
             "
             INSERT OR IGNORE INTO pinboard_items (pinboard_id, clip_id, sort_order, pinned_at)
             VALUES (?1, ?2, ?3, ?4)
             ",
-            params![pinboard_id, clip_id, next_order, now_ms()],
+            params![pinboard_id, clip_id, next_order, now],
         )?;
+        if affected > 0 {
+            tx.execute(
+                "
+                UPDATE clip_items
+                SET updated_at = MAX(updated_at + 1, ?1)
+                WHERE id = ?2 AND deleted_at IS NULL
+                ",
+                params![now, clip_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(affected > 0)
     }
 
     /// Removes a clip item from a pinboard.
     pub fn remove_from_pinboard(&self, clip_id: &str, pinboard_id: &str) -> Result<bool, DbError> {
-        let conn = self.lock_conn()?;
-        let affected = conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
             "DELETE FROM pinboard_items WHERE clip_id = ?1 AND pinboard_id = ?2",
             params![clip_id, pinboard_id],
         )?;
+        if affected > 0 {
+            tx.execute(
+                "
+                UPDATE clip_items
+                SET updated_at = MAX(updated_at + 1, ?1)
+                WHERE id = ?2 AND deleted_at IS NULL
+                ",
+                params![now_ms(), clip_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -816,6 +904,551 @@ impl Database {
         )?;
         Ok(normalized)
     }
+
+    /// Loads persisted [`S3Config`] (without secrets) or returns defaults if not yet configured.
+    pub fn get_s3_config(&self) -> Result<S3Config, DbError> {
+        let conn = self.lock_conn()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![S3_CONFIG_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(raw) => {
+                let mut cfg: S3Config = serde_json::from_str(&raw)?;
+                cfg.has_secret_key = false;
+                cfg.has_passphrase = false;
+                Ok(cfg)
+            }
+            None => Ok(S3Config::default()),
+        }
+    }
+
+    /// Normalizes and persists non-secret [`S3Config`] fields in `app_settings`.
+    pub fn save_s3_config(&self, config: &S3Config) -> Result<S3Config, DbError> {
+        let normalized = normalize_s3_config(config);
+        let value_json = serde_json::to_string(&normalized)?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            ",
+            params![S3_CONFIG_KEY, value_json, now_ms()],
+        )?;
+        Ok(normalized)
+    }
+
+    /// Lists all clips modified at or after `since_ms`, including soft-deleted tombstones.
+    pub fn list_all_clips_for_sync(&self, since_ms: i64) -> Result<Vec<ClipItem>, DbError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+                c.id, c.content_hash, c.item_type, c.title, c.plain_text, c.rich_content,
+                c.blob_path, c.thumb_path, c.metadata_json,
+                c.source_app_id, c.source_app_name, c.source_app_icon, c.source_accent,
+                c.is_pinned, c.use_count, c.created_at, c.updated_at, c.last_used_at, c.deleted_at
+            FROM clip_items c
+            WHERE c.updated_at >= ?1
+            ORDER BY c.updated_at ASC, c.rowid ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![since_ms], row_to_clip_item)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        attach_pinboard_ids(&conn, &mut items)?;
+        Ok(items)
+    }
+
+    /// Lists all pinboards modified at or after `since_ms`, including soft-deleted tombstones.
+    pub fn list_all_pinboards_for_sync(&self, since_ms: i64) -> Result<Vec<Pinboard>, DbError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+                p.id, p.name, p.color, p.sort_order, p.created_at, p.updated_at, p.deleted_at,
+                (
+                    SELECT COUNT(*)
+                    FROM pinboard_items pi
+                    JOIN clip_items c ON c.id = pi.clip_id
+                    WHERE pi.pinboard_id = p.id AND c.deleted_at IS NULL
+                ) AS item_count
+            FROM pinboards p
+            WHERE p.updated_at >= ?1
+            ORDER BY p.updated_at ASC, p.rowid ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![since_ms], row_to_pinboard)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Applies a remote [`Pinboard`] snapshot using last-writer-wins (`updated_at`).
+    ///
+    /// Returns `true` if the local database changed.
+    pub fn apply_remote_pinboard(&self, board: &Pinboard) -> Result<bool, DbError> {
+        let effective_updated = board
+            .updated_at
+            .max(board.created_at)
+            .max(board.deleted_at.unwrap_or(0));
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        let existing: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT updated_at, deleted_at FROM pinboards WHERE id = ?1",
+                params![board.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let changed = match existing {
+            Some((local_updated, local_deleted)) => {
+                let remote_wins = effective_updated > local_updated
+                    || (effective_updated == local_updated
+                        && board.deleted_at.is_some()
+                        && local_deleted.is_none());
+                if !remote_wins {
+                    false
+                } else {
+                    tx.execute(
+                        "
+                        UPDATE pinboards
+                        SET name = ?1,
+                            color = ?2,
+                            sort_order = ?3,
+                            created_at = ?4,
+                            updated_at = ?5,
+                            deleted_at = ?6
+                        WHERE id = ?7
+                        ",
+                        params![
+                            board.name,
+                            board.color,
+                            board.sort_order,
+                            board.created_at,
+                            effective_updated,
+                            board.deleted_at,
+                            board.id,
+                        ],
+                    )?;
+                    if board.deleted_at.is_some() {
+                        tx.execute(
+                            "DELETE FROM pinboard_items WHERE pinboard_id = ?1",
+                            params![board.id],
+                        )?;
+                    }
+                    true
+                }
+            }
+            None => {
+                tx.execute(
+                    "
+                    INSERT INTO pinboards (
+                        id, name, color, sort_order, created_at, updated_at, deleted_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ",
+                    params![
+                        board.id,
+                        board.name,
+                        board.color,
+                        board.sort_order,
+                        board.created_at,
+                        effective_updated,
+                        board.deleted_at,
+                    ],
+                )?;
+                true
+            }
+        };
+
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Applies a remote [`ClipItem`] snapshot using LWW (`updated_at`), content-hash merging,
+    /// and pinboard association syncing.
+    ///
+    /// Returns `true` if the local database changed.
+    pub fn apply_remote_clip(&self, item: &ClipItem) -> Result<bool, DbError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        let metadata_json = serde_json::to_string(&item.metadata)?;
+        let existing_by_id: Option<(i64, Option<i64>, i64, i64, i64)> = tx
+            .query_row(
+                "
+                SELECT updated_at, deleted_at, is_pinned, use_count, created_at
+                FROM clip_items
+                WHERE id = ?1
+                ",
+                params![item.id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((local_updated, local_deleted, local_pinned, local_use_count, local_created)) =
+            existing_by_id
+        {
+            if local_deleted.is_some() && item.deleted_at.is_some() {
+                return Ok(false);
+            }
+            let remote_wins = item.updated_at > local_updated
+                || (item.updated_at == local_updated
+                    && item.deleted_at.is_some()
+                    && local_deleted.is_none());
+            if !remote_wins {
+                return Ok(false);
+            }
+
+            let merged_pinned = if item.deleted_at.is_some() {
+                item.is_pinned
+            } else {
+                item.is_pinned || local_pinned != 0
+            };
+            let merged_use_count = local_use_count.max(item.use_count as i64);
+            let merged_created = local_created.min(item.created_at);
+
+            tx.execute(
+                "
+                UPDATE clip_items
+                SET content_hash = ?1,
+                    item_type = ?2,
+                    title = ?3,
+                    plain_text = ?4,
+                    rich_content = ?5,
+                    blob_path = COALESCE(?6, blob_path),
+                    thumb_path = COALESCE(?7, thumb_path),
+                    metadata_json = ?8,
+                    source_app_id = COALESCE(?9, source_app_id),
+                    source_app_name = COALESCE(?10, source_app_name),
+                    source_app_icon = COALESCE(?11, source_app_icon),
+                    source_accent = COALESCE(?12, source_accent),
+                    is_pinned = ?13,
+                    use_count = ?14,
+                    created_at = ?15,
+                    updated_at = ?16,
+                    last_used_at = COALESCE(?17, last_used_at),
+                    deleted_at = ?18
+                WHERE id = ?19
+                ",
+                params![
+                    item.content_hash,
+                    item.item_type.as_str(),
+                    item.title,
+                    item.plain_text,
+                    item.rich_content,
+                    item.blob_path,
+                    item.thumb_path,
+                    metadata_json,
+                    item.source_app_id,
+                    item.source_app_name,
+                    item.source_app_icon,
+                    item.source_accent,
+                    i64::from(merged_pinned),
+                    merged_use_count,
+                    merged_created,
+                    item.updated_at,
+                    item.last_used_at,
+                    item.deleted_at,
+                    item.id,
+                ],
+            )?;
+
+            if item.deleted_at.is_some() {
+                tx.execute(
+                    "DELETE FROM pinboard_items WHERE clip_id = ?1",
+                    params![item.id],
+                )?;
+            } else {
+                sync_clip_pinboards(&tx, &item.id, &item.pinboard_ids, item.updated_at)?;
+            }
+
+            tx.commit()?;
+            return Ok(true);
+        }
+
+        let existing_by_hash: Option<(String, i64, Option<i64>, i64, i64, i64)> = tx
+            .query_row(
+                "
+                SELECT id, updated_at, deleted_at, is_pinned, use_count, created_at
+                FROM clip_items
+                WHERE content_hash = ?1
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 1
+                ",
+                params![item.content_hash],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((
+            local_id,
+            local_updated,
+            local_deleted,
+            local_pinned,
+            local_use_count,
+            local_created,
+        )) = existing_by_hash
+        {
+            if local_deleted.is_some() && item.deleted_at.is_some() {
+                return Ok(false);
+            }
+            let remote_wins = item.updated_at > local_updated
+                || (item.updated_at == local_updated
+                    && item.deleted_at.is_some()
+                    && local_deleted.is_none());
+            if !remote_wins {
+                return Ok(false);
+            }
+
+            let merged_pinned = if item.deleted_at.is_some() {
+                item.is_pinned
+            } else {
+                item.is_pinned || local_pinned != 0
+            };
+            let merged_use_count = local_use_count.max(item.use_count as i64);
+            let merged_created = local_created.min(item.created_at);
+
+            tx.execute(
+                "
+                UPDATE clip_items
+                SET item_type = ?1,
+                    title = ?2,
+                    plain_text = ?3,
+                    rich_content = ?4,
+                    blob_path = COALESCE(?5, blob_path),
+                    thumb_path = COALESCE(?6, thumb_path),
+                    metadata_json = ?7,
+                    source_app_id = COALESCE(?8, source_app_id),
+                    source_app_name = COALESCE(?9, source_app_name),
+                    source_app_icon = COALESCE(?10, source_app_icon),
+                    source_accent = COALESCE(?11, source_accent),
+                    is_pinned = ?12,
+                    use_count = ?13,
+                    created_at = ?14,
+                    updated_at = ?15,
+                    last_used_at = COALESCE(?16, last_used_at),
+                    deleted_at = ?17
+                WHERE id = ?18
+                ",
+                params![
+                    item.item_type.as_str(),
+                    item.title,
+                    item.plain_text,
+                    item.rich_content,
+                    item.blob_path,
+                    item.thumb_path,
+                    metadata_json,
+                    item.source_app_id,
+                    item.source_app_name,
+                    item.source_app_icon,
+                    item.source_accent,
+                    i64::from(merged_pinned),
+                    merged_use_count,
+                    merged_created,
+                    item.updated_at,
+                    item.last_used_at,
+                    item.deleted_at,
+                    local_id,
+                ],
+            )?;
+
+            if item.deleted_at.is_some() {
+                tx.execute(
+                    "DELETE FROM pinboard_items WHERE clip_id = ?1",
+                    params![local_id],
+                )?;
+            } else {
+                sync_clip_pinboards(&tx, &local_id, &item.pinboard_ids, item.updated_at)?;
+            }
+
+            tx.commit()?;
+            return Ok(true);
+        }
+
+        tx.execute(
+            "
+            INSERT INTO clip_items (
+                id, content_hash, item_type, title, plain_text, rich_content,
+                blob_path, thumb_path, metadata_json,
+                source_app_id, source_app_name, source_app_icon, source_accent,
+                is_pinned, use_count, created_at, updated_at, last_used_at, deleted_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19
+            )
+            ",
+            params![
+                item.id,
+                item.content_hash,
+                item.item_type.as_str(),
+                item.title,
+                item.plain_text,
+                item.rich_content,
+                item.blob_path,
+                item.thumb_path,
+                metadata_json,
+                item.source_app_id,
+                item.source_app_name,
+                item.source_app_icon,
+                item.source_accent,
+                i64::from(item.is_pinned),
+                item.use_count as i64,
+                item.created_at,
+                item.updated_at,
+                item.last_used_at,
+                item.deleted_at,
+            ],
+        )?;
+
+        if item.deleted_at.is_none() {
+            sync_clip_pinboards(&tx, &item.id, &item.pinboard_ids, item.updated_at)?;
+        }
+
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Updates local `blob_path` and `thumb_path` on a clip without changing `updated_at`.
+    pub fn update_clip_media_paths(
+        &self,
+        id: &str,
+        blob_path: Option<&str>,
+        thumb_path: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE clip_items SET blob_path = ?1, thumb_path = ?2 WHERE id = ?3",
+            params![blob_path, thumb_path, id],
+        )?;
+        Ok(())
+    }
+
+    /// Reads a sync metadata string value by key.
+    pub fn get_sync_meta(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.lock_conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Stores or updates a sync metadata string value by key.
+    pub fn set_sync_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "
+            INSERT INTO sync_meta (key, value)
+            VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            ",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a sync metadata entry by key.
+    pub fn delete_sync_meta(&self, key: &str) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM sync_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Returns whether a content-addressed media blob hash has already been uploaded to S3.
+    pub fn is_blob_uploaded(&self, content_hash: &str) -> Result<bool, DbError> {
+        let conn = self.lock_conn()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sync_uploaded_blobs WHERE content_hash = ?1",
+                params![content_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Marks a content-addressed media blob hash as uploaded to S3.
+    pub fn mark_blob_uploaded(&self, content_hash: &str) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "
+            INSERT INTO sync_uploaded_blobs (content_hash, uploaded_at)
+            VALUES (?1, ?2)
+            ON CONFLICT(content_hash) DO UPDATE SET uploaded_at = excluded.uploaded_at
+            ",
+            params![content_hash, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Clears the cached list of uploaded blob hashes (e.g., when switching buckets/prefixes).
+    pub fn clear_uploaded_blobs(&self) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM sync_uploaded_blobs", [])?;
+        Ok(())
+    }
+}
+
+/// Normalizes an [`S3Config`] for persistence and S3 request generation.
+#[must_use]
+pub fn normalize_s3_config(config: &S3Config) -> S3Config {
+    let mut out = config.clone();
+    out.endpoint = out.endpoint.trim().trim_end_matches('/').to_owned();
+    let region = out.region.trim();
+    out.region = if region.is_empty() {
+        "us-east-1".to_owned()
+    } else {
+        region.to_owned()
+    };
+    out.bucket = out.bucket.trim().to_owned();
+    let trimmed_prefix = out.prefix.trim().trim_start_matches('/');
+    out.prefix = if trimmed_prefix.is_empty() {
+        String::new()
+    } else if trimmed_prefix.ends_with('/') {
+        trimmed_prefix.to_owned()
+    } else {
+        format!("{trimmed_prefix}/")
+    };
+    out.access_key_id = out.access_key_id.trim().to_owned();
+    out.has_secret_key = false;
+    out.has_passphrase = false;
+    out
 }
 
 fn apply_migration_v1(tx: &Transaction<'_>) -> Result<(), DbError> {
@@ -908,6 +1541,78 @@ fn apply_migration_v1(tx: &Transaction<'_>) -> Result<(), DbError> {
     Ok(())
 }
 
+fn apply_migration_v2(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(pinboards)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            existing_cols.insert(col?);
+        }
+    }
+
+    if !existing_cols.contains("updated_at") {
+        tx.execute_batch(
+            "
+            ALTER TABLE pinboards ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+            UPDATE pinboards SET updated_at = created_at WHERE updated_at = 0;
+            ",
+        )?;
+    }
+
+    if !existing_cols.contains("deleted_at") {
+        tx.execute_batch("ALTER TABLE pinboards ADD COLUMN deleted_at INTEGER;")?;
+    }
+
+    tx.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_pinboards_updated_at ON pinboards (updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS sync_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_uploaded_blobs (
+            content_hash TEXT PRIMARY KEY,
+            uploaded_at INTEGER NOT NULL
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+fn sync_clip_pinboards(
+    tx: &Transaction<'_>,
+    clip_id: &str,
+    pinboard_ids: &[String],
+    pinned_at: i64,
+) -> Result<(), DbError> {
+    tx.execute(
+        "DELETE FROM pinboard_items WHERE clip_id = ?1",
+        params![clip_id],
+    )?;
+    for (idx, pb_id) in pinboard_ids.iter().enumerate() {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM pinboards WHERE id = ?1 AND deleted_at IS NULL",
+                params![pb_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            tx.execute(
+                "
+                INSERT OR IGNORE INTO pinboard_items (pinboard_id, clip_id, sort_order, pinned_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ",
+                params![pb_id, clip_id, idx as i64, pinned_at],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn seed_default_ignored_apps(conn: &mut Connection) -> Result<(), DbError> {
     let seeded: Option<String> = conn
         .query_row(
@@ -984,6 +1689,7 @@ fn attach_pinboard_ids(conn: &Connection, items: &mut [ClipItem]) -> Result<(), 
         SELECT pi.clip_id, pi.pinboard_id
         FROM pinboard_items pi
         JOIN pinboards p ON p.id = pi.pinboard_id
+        WHERE p.deleted_at IS NULL
         ORDER BY p.sort_order ASC, pi.pinned_at ASC
         ",
     )?;
@@ -1039,7 +1745,7 @@ fn fetch_pinboard_by_id(conn: &Connection, id: &str) -> Result<Option<Pinboard>,
         .query_row(
             "
             SELECT
-                p.id, p.name, p.color, p.sort_order, p.created_at,
+                p.id, p.name, p.color, p.sort_order, p.created_at, p.updated_at, p.deleted_at,
                 (
                     SELECT COUNT(*)
                     FROM pinboard_items pi
@@ -1047,7 +1753,7 @@ fn fetch_pinboard_by_id(conn: &Connection, id: &str) -> Result<Option<Pinboard>,
                     WHERE pi.pinboard_id = p.id AND c.deleted_at IS NULL
                 ) AS item_count
             FROM pinboards p
-            WHERE p.id = ?1
+            WHERE p.id = ?1 AND p.deleted_at IS NULL
             ",
             params![id],
             row_to_pinboard,
@@ -1056,13 +1762,15 @@ fn fetch_pinboard_by_id(conn: &Connection, id: &str) -> Result<Option<Pinboard>,
 }
 
 fn row_to_pinboard(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pinboard> {
-    let item_count_int: i64 = row.get(5)?;
+    let item_count_int: i64 = row.get(7)?;
     Ok(Pinboard {
         id: row.get(0)?,
         name: row.get(1)?,
         color: row.get(2)?,
         sort_order: row.get(3)?,
         created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        deleted_at: row.get(6)?,
         item_count: item_count_int.max(0) as u64,
     })
 }
@@ -1294,5 +2002,116 @@ mod tests {
 
         let pinned = db.toggle_pin(&item.id).unwrap();
         assert!(pinned.is_pinned);
+    }
+
+    #[test]
+    fn migration_v1_to_v2_is_idempotent_and_backfills_pinboards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.sqlite3");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at INTEGER NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            apply_migration_v1(&tx).unwrap();
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1000)",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO pinboards (id, name, color, sort_order, created_at) VALUES ('pb-1', 'Work', '#2563EB', 0, 5555)",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Open with Database::open -> runs migration v2 automatically
+        let db = Database::open(&db_path).unwrap();
+        let boards = db.list_pinboards().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].id, "pb-1");
+        assert_eq!(boards[0].created_at, 5555);
+        assert_eq!(boards[0].updated_at, 5555);
+        assert_eq!(boards[0].deleted_at, None);
+
+        // Re-opening is completely idempotent
+        drop(db);
+        let db2 = Database::open(&db_path).unwrap();
+        assert_eq!(db2.list_pinboards().unwrap().len(), 1);
+        db2.set_sync_meta("cursor", "42").unwrap();
+        assert_eq!(db2.get_sync_meta("cursor").unwrap().as_deref(), Some("42"));
+        assert!(!db2.is_blob_uploaded("abc").unwrap());
+        db2.mark_blob_uploaded("abc").unwrap();
+        assert!(db2.is_blob_uploaded("abc").unwrap());
+        db2.clear_uploaded_blobs().unwrap();
+        assert!(!db2.is_blob_uploaded("abc").unwrap());
+    }
+
+    #[test]
+    fn soft_deletes_and_lww_sync_merge_by_content_hash() {
+        let db_a = Database::open_in_memory().unwrap();
+        let db_b = Database::open_in_memory().unwrap();
+
+        let pb_a = db_a.create_pinboard("Snippets", Some("#059669")).unwrap();
+        let clip_a = db_a
+            .upsert_clip(make_text_record("shared snippet", 1000, false))
+            .unwrap();
+        db_a.assign_pinboard(&clip_a.id, &pb_a.id).unwrap();
+
+        // Device B independently copied the exact same content earlier (t=500, different UUID)
+        let clip_b = db_b
+            .upsert_clip(make_text_record("shared snippet", 500, false))
+            .unwrap();
+        assert_ne!(clip_a.id, clip_b.id);
+
+        // Sync A -> B: pinboard first, then clip (should merge into clip_b by content_hash)
+        let boards_a = db_a.list_all_pinboards_for_sync(0).unwrap();
+        for b in &boards_a {
+            assert!(db_b.apply_remote_pinboard(b).unwrap());
+        }
+        let clips_a = db_a.list_all_clips_for_sync(0).unwrap();
+        for c in &clips_a {
+            assert!(db_b.apply_remote_clip(c).unwrap());
+            // Second identical apply returns false (no change)
+            assert!(!db_b.apply_remote_clip(c).unwrap());
+        }
+
+        let (b_items, b_total) = db_b.query_items(&QueryParams::default()).unwrap();
+        assert_eq!(b_total, 1);
+        assert_eq!(b_items[0].id, clip_b.id);
+        assert_eq!(b_items[0].pinboard_ids, vec![pb_a.id.clone()]);
+
+        // Soft delete on Device A emits tombstone in sync query but hides from UI queries
+        assert!(db_a.delete_item(&clip_a.id).unwrap());
+        assert!(!db_a.delete_item(&clip_a.id).unwrap());
+        assert!(db_a.get_item(&clip_a.id).unwrap().is_none());
+        assert_eq!(db_a.query_items(&QueryParams::default()).unwrap().1, 0);
+
+        let tombstones = db_a.list_all_clips_for_sync(clip_a.updated_at).unwrap();
+        assert_eq!(tombstones.len(), 1);
+        assert!(tombstones[0].deleted_at.is_some());
+
+        // Applying tombstone on Device B hides clip_b
+        assert!(db_b.apply_remote_clip(&tombstones[0]).unwrap());
+        assert_eq!(db_b.query_items(&QueryParams::default()).unwrap().1, 0);
+
+        // Soft delete pinboard propagates cleanly too
+        assert!(db_a.delete_pinboard(&pb_a.id).unwrap());
+        assert!(db_a.list_pinboards().unwrap().is_empty());
+        let pb_tombstones = db_a.list_all_pinboards_for_sync(0).unwrap();
+        assert_eq!(pb_tombstones.len(), 1);
+        assert!(pb_tombstones[0].deleted_at.is_some());
+        assert!(db_b.apply_remote_pinboard(&pb_tombstones[0]).unwrap());
+        assert!(db_b.list_pinboards().unwrap().is_empty());
     }
 }

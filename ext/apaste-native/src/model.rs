@@ -142,7 +142,14 @@ pub struct Pinboard {
     pub sort_order: i64,
     /// Creation timestamp in Unix milliseconds.
     pub created_at: i64,
+    /// Last modification timestamp in Unix milliseconds.
+    #[serde(default)]
+    pub updated_at: i64,
+    /// Soft-delete timestamp in Unix milliseconds, if any.
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
     /// Number of active clips assigned to this pinboard.
+    #[serde(default)]
     pub item_count: u64,
 }
 
@@ -333,4 +340,218 @@ pub struct NewClipRecord {
     pub source_accent: Option<String>,
     pub is_pinned: bool,
     pub timestamp_ms: i64,
+}
+
+/// Non-secret S3-compatible sync configuration returned to the UI and persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3Config {
+    /// Whether S3 remote sync is enabled.
+    pub enabled: bool,
+    /// S3-compatible endpoint URL (e.g. `https://s3.amazonaws.com` or `http://127.0.0.1:9000`).
+    pub endpoint: String,
+    /// AWS/S3 region identifier (e.g. `"us-east-1"` or `"auto"` for Cloudflare R2).
+    pub region: String,
+    /// Target S3 bucket name.
+    pub bucket: String,
+    /// Optional object key prefix (default `"apaste/"`).
+    pub prefix: String,
+    /// S3 access key ID.
+    #[serde(alias = "accessKeyId")]
+    pub access_key_id: String,
+    /// Use path-style URLs (`endpoint/bucket/key`) rather than virtual-hosted (`bucket.endpoint/key`).
+    #[serde(alias = "forcePathStyle")]
+    pub force_path_style: bool,
+    /// Automatic background sync interval in minutes (`0` = manual only).
+    #[serde(alias = "autoSyncIntervalMins")]
+    pub auto_sync_interval_mins: u32,
+    /// Whether to trigger sync automatically after capturing a new clip.
+    #[serde(alias = "syncOnCapture")]
+    pub sync_on_capture: bool,
+    /// Whether image blobs should be synced to/from S3.
+    #[serde(alias = "syncImages")]
+    pub sync_images: bool,
+    /// Maximum media blob size in MiB allowed for upload (`0` = unlimited).
+    #[serde(alias = "maxBlobMb")]
+    pub max_blob_mb: u32,
+    /// Whether end-to-end AES-256-GCM encryption is enabled for remote payloads.
+    #[serde(alias = "encryptionEnabled")]
+    pub encryption_enabled: bool,
+    /// Read-only indicator showing whether a secret access key is stored securely.
+    #[serde(alias = "hasSecretKey")]
+    pub has_secret_key: bool,
+    /// Read-only indicator showing whether an E2E encryption passphrase is stored securely.
+    #[serde(alias = "hasPassphrase")]
+    pub has_passphrase: bool,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            region: "us-east-1".to_owned(),
+            bucket: String::new(),
+            prefix: "apaste/".to_owned(),
+            access_key_id: String::new(),
+            force_path_style: true,
+            auto_sync_interval_mins: 0,
+            sync_on_capture: false,
+            sync_images: true,
+            max_blob_mb: 10,
+            encryption_enabled: false,
+            has_secret_key: false,
+            has_passphrase: false,
+        }
+    }
+}
+
+/// Input payload accepted by `APasteEngine::save_s3_config` and `test_s3_connection`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaveS3ConfigInput {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    #[serde(alias = "accessKeyId")]
+    pub access_key_id: String,
+    #[serde(alias = "forcePathStyle")]
+    pub force_path_style: bool,
+    #[serde(alias = "autoSyncIntervalMins")]
+    pub auto_sync_interval_mins: u32,
+    #[serde(alias = "syncOnCapture")]
+    pub sync_on_capture: bool,
+    #[serde(alias = "syncImages")]
+    pub sync_images: bool,
+    #[serde(alias = "maxBlobMb")]
+    pub max_blob_mb: u32,
+    #[serde(alias = "encryptionEnabled")]
+    pub encryption_enabled: bool,
+    #[serde(alias = "secretAccessKey")]
+    pub secret_access_key: Option<String>,
+    #[serde(alias = "clearSecretKey")]
+    pub clear_secret_key: Option<bool>,
+    #[serde(alias = "encryptionPassphrase")]
+    pub encryption_passphrase: Option<String>,
+    #[serde(alias = "clearPassphrase")]
+    pub clear_passphrase: Option<bool>,
+}
+
+impl Default for SaveS3ConfigInput {
+    fn default() -> Self {
+        let base = S3Config::default();
+        Self {
+            enabled: base.enabled,
+            endpoint: base.endpoint,
+            region: base.region,
+            bucket: base.bucket,
+            prefix: base.prefix,
+            access_key_id: base.access_key_id,
+            force_path_style: base.force_path_style,
+            auto_sync_interval_mins: base.auto_sync_interval_mins,
+            sync_on_capture: base.sync_on_capture,
+            sync_images: base.sync_images,
+            max_blob_mb: base.max_blob_mb,
+            encryption_enabled: base.encryption_enabled,
+            secret_access_key: None,
+            clear_secret_key: None,
+            encryption_passphrase: None,
+            clear_passphrase: None,
+        }
+    }
+}
+
+impl fmt::Debug for SaveS3ConfigInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveS3ConfigInput")
+            .field("enabled", &self.enabled)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("access_key_id", &self.access_key_id)
+            .field("force_path_style", &self.force_path_style)
+            .field("auto_sync_interval_mins", &self.auto_sync_interval_mins)
+            .field("sync_on_capture", &self.sync_on_capture)
+            .field("sync_images", &self.sync_images)
+            .field("max_blob_mb", &self.max_blob_mb)
+            .field("encryption_enabled", &self.encryption_enabled)
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("clear_secret_key", &self.clear_secret_key)
+            .field(
+                "encryption_passphrase",
+                &self.encryption_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("clear_passphrase", &self.clear_passphrase)
+            .finish()
+    }
+}
+
+impl SaveS3ConfigInput {
+    /// Converts this input DTO into an [`S3Config`] (without secret fields).
+    #[must_use]
+    pub fn to_s3_config(&self) -> S3Config {
+        S3Config {
+            enabled: self.enabled,
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+            access_key_id: self.access_key_id.clone(),
+            force_path_style: self.force_path_style,
+            auto_sync_interval_mins: self.auto_sync_interval_mins,
+            sync_on_capture: self.sync_on_capture,
+            sync_images: self.sync_images,
+            max_blob_mb: self.max_blob_mb,
+            encryption_enabled: self.encryption_enabled,
+            has_secret_key: false,
+            has_passphrase: false,
+        }
+    }
+}
+
+/// Outcome of `APasteEngine::test_s3_connection`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3TestResult {
+    /// Whether the S3 endpoint and credentials passed verification.
+    pub ok: bool,
+    /// Round-trip latency in milliseconds.
+    pub latency_ms: u64,
+    /// Human-readable status or error message.
+    pub message: String,
+}
+
+/// Current state and summary metrics of S3 synchronization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    /// Sync lifecycle state: `"idle"`, `"syncing"`, `"success"`, or `"error"`.
+    pub state: String,
+    /// Unix millisecond timestamp of the last successful sync.
+    pub last_synced_at: Option<i64>,
+    /// Number of objects uploaded during the last/current sync run.
+    pub uploaded_count: u64,
+    /// Number of objects downloaded and applied during the last/current sync run.
+    pub downloaded_count: u64,
+    /// Number of remote tombstones applied locally during the last/current sync run.
+    pub deleted_count: u64,
+    /// Error message from the most recent failed sync, if any.
+    pub last_error: Option<String>,
+}
+
+impl Default for SyncStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_owned(),
+            last_synced_at: None,
+            uploaded_count: 0,
+            downloaded_count: 0,
+            deleted_count: 0,
+            last_error: None,
+        }
+    }
 }

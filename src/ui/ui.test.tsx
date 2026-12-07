@@ -171,4 +171,85 @@ describe("src/ui design system", () => {
     await app.press("id:sample-dialog-close");
     await app.waitFor("id:sample-dialog", { state: "gone" });
   });
+
+  test("normalizeKeyEvent pure helper validates shortcuts, special keys, reserved strokes, and AltGraph", async () => {
+    const app = await open("./ui.harness.tsx", {
+      platform: "windows",
+      width: 920,
+      height: 1000,
+    });
+
+    expect(app.texts()).toContain("Normalize: PASS (17/17)");
+  });
+
+  test("ShortcutRecorder supports recording, conflict detection, validation, clear, and reset to default", async () => {
+    const app = await open("./ui.harness.tsx", {
+      platform: "linux",
+      width: 920,
+      height: 1000,
+    });
+
+    expect(app.shows("id:shortcut-recorder")).toBe(true);
+    expect(app.shows("id:shortcut-recorder-badge")).toBe(true);
+    expect(app.shows("id:shortcut-recorder-clear")).toBe(true);
+    expect(app.enabled("id:shortcut-recorder-reset")).toBe(false);
+    expect(app.texts()).toContain("Shortcut: Alt+Shift+V | Recording: false");
+
+    // Start recording, then cancel with Escape
+    await app.press("id:shortcut-recorder");
+    expect(app.texts()).toContain("Shortcut: Alt+Shift+V | Recording: true");
+    expect(app.texts()).toContain("Press shortcut keys… (Esc to cancel)");
+    await app.keyboard.press("escape");
+    expect(app.texts()).toContain("Shortcut: Alt+Shift+V | Recording: false");
+
+    // Start recording and test single letter without modifier error
+    await app.press("id:shortcut-recorder");
+    await app.keyboard.press("a");
+    expect(app.shows("id:shortcut-recorder-error")).toBe(true);
+    expect(app.texts()).toContain(
+      "Include a modifier key (Ctrl, Alt, Shift, or Cmd/Win) or use a function key",
+    );
+    expect(app.texts()).toContain("Shortcut: Alt+Shift+V | Recording: true");
+
+    // Press conflicting shortcut ("ctrl+shift+s")
+    await app.keyboard.press("ctrl+shift+s");
+    expect(app.shows("id:shortcut-recorder-error")).toBe(true);
+    expect(app.texts()).toContain(
+      "This shortcut is already used by another action",
+    );
+    expect(app.texts()).toContain("Shortcut: Alt+Shift+V | Recording: true");
+
+    // Record valid non-conflicting shortcut ("ctrl+alt+k")
+    await app.keyboard.press("ctrl+alt+k");
+    expect(app.texts()).toContain("Shortcut: ctrl+alt+k | Recording: false");
+    expect(app.shows("id:shortcut-recorder-error")).toBe(false);
+    expect(app.enabled("id:shortcut-recorder-reset")).toBe(true);
+
+    // Reset back to default
+    await app.press("id:shortcut-recorder-reset");
+    expect(app.texts()).toContain("Shortcut: Alt+Shift+V | Recording: false");
+    expect(app.enabled("id:shortcut-recorder-reset")).toBe(false);
+
+    // Clear shortcut via Clear button
+    await app.press("id:shortcut-recorder-clear");
+    expect(app.texts()).toContain("Shortcut: empty | Recording: false");
+    expect(app.shows("id:shortcut-recorder-clear")).toBe(false);
+    expect(app.texts()).toContain("Click to record shortcut");
+    expect(app.enabled("id:shortcut-recorder-reset")).toBe(true);
+
+    // Record standalone F8, then clear with Backspace while recording
+    await app.press("id:shortcut-recorder");
+    await app.keyboard.press("f8");
+    expect(app.texts()).toContain("Shortcut: f8 | Recording: false");
+    expect(app.shows("id:shortcut-recorder-clear")).toBe(true);
+
+    await app.press("id:shortcut-recorder");
+    await app.keyboard.press("backspace");
+    expect(app.texts()).toContain("Shortcut: empty | Recording: false");
+
+    // External registration error display
+    await app.press("id:btn-toggle-reg-error");
+    expect(app.shows("id:shortcut-recorder-error")).toBe(true);
+    expect(app.texts()).toContain("Shortcut could not be registered");
+  });
 });

@@ -160,3 +160,67 @@ export interface UpdateState {
   canInstall?: boolean;
   url?: string | null;
 }
+
+/** Non-secret S3-compatible sync configuration persisted by the native engine. */
+export interface S3Config {
+  enabled: boolean;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  access_key_id: string;
+  force_path_style: boolean;
+  auto_sync_interval_mins: number;
+  sync_on_capture: boolean;
+  sync_images: boolean;
+  max_blob_mb: number;
+  encryption_enabled: boolean;
+  has_secret_key: boolean;
+  has_passphrase: boolean;
+}
+
+/** Input payload accepted by `APasteEngine.saveS3Config` and `testS3Connection`. */
+export interface SaveS3ConfigInput {
+  enabled: boolean;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  access_key_id: string;
+  force_path_style: boolean;
+  auto_sync_interval_mins: number;
+  sync_on_capture: boolean;
+  sync_images: boolean;
+  max_blob_mb: number;
+  encryption_enabled: boolean;
+  secret_access_key?: string | null;
+  clear_secret_key?: boolean | null;
+  encryption_passphrase?: string | null;
+  clear_passphrase?: boolean | null;
+}
+
+/** Outcome returned by `APasteEngine.testS3Connection`. */
+export interface S3TestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+}
+
+/** Lifecycle status for S3 remote synchronization. */
+export type SyncState = "idle" | "syncing" | "success" | "error";
+
+/** Current state and summary metrics of S3 synchronization. */
+export interface SyncStatus {
+  state: SyncState;
+  last_synced_at: number | null;
+  uploaded_count: number;
+  downloaded_count: number;
+  deleted_count: number;
+  last_error: string | null;
+}
+
+/** OS global shortcut registration health for Drawer and Paste Stack hotkeys. */
+export interface ShortcutRegistrationStatus {
+  hotkeyOk: boolean;
+  stackHotkeyOk: boolean;
+}

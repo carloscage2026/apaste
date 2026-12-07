@@ -18,6 +18,7 @@ import {
   refreshPermissionStatus,
   refreshSettings,
 } from "./settings";
+import { refreshS3Config } from "./sync";
 
 const DEFAULT_QUERY_LIMIT = 100;
 
@@ -280,6 +281,7 @@ export async function initEngine(dataDir?: string): Promise<InitInfo | null> {
       refreshSettings(),
       refreshIgnoredApps(),
       refreshPermissionStatus(),
+      refreshS3Config({ silent: true }).catch(() => undefined),
     ]);
 
     return info;

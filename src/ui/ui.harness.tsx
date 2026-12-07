@@ -1,4 +1,5 @@
 import { Image, mount, platform, Scroll, signal, Text, token, View } from "nsh";
+import type { KeyEvent, Modifiers, OS } from "nsh";
 import { Window } from "nsh/desktop";
 import {
   Badge,
@@ -7,8 +8,11 @@ import {
   Dialog,
   EmptyState,
   Input,
+  ShortcutRecorder,
   Switch,
   Tabs,
+  formatShortcutDisplay,
+  normalizeKeyEvent,
 } from "./index";
 import type { TabItem } from "./index";
 
@@ -17,6 +21,169 @@ const SEARCH_ICON_SVG =
 
 const INFO_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M12 16v-4'/%3E%3Cpath d='M12 8h.01'/%3E%3C/svg%3E";
+
+function makeKeyEvent(
+  key: string,
+  code: string,
+  overrides?: Partial<Modifiers>,
+): KeyEvent {
+  return {
+    key,
+    code,
+    modifiers: {
+      control: false,
+      alt: false,
+      shift: false,
+      platform: false,
+      altGraph: false,
+      ...overrides,
+    },
+    repeat: false,
+    defaultPrevented: false,
+  };
+}
+
+function runNormalizeKeyEventChecks(): string {
+  const failures: string[] = [];
+  const check = (name: string, ok: boolean) => {
+    if (!ok) {
+      failures.push(name);
+    }
+  };
+
+  const checkShortcut = (
+    name: string,
+    event: KeyEvent,
+    os: OS,
+    expectedCanonical: string,
+  ) => {
+    const res = normalizeKeyEvent(event, os);
+    check(
+      name,
+      res.kind === "shortcut" &&
+        res.canonical === expectedCanonical &&
+        res.display.length > 0,
+    );
+  };
+
+  checkShortcut(
+    "ctrl+shift+v",
+    makeKeyEvent("V", "KeyV", { control: true, shift: true }),
+    "windows",
+    "ctrl+shift+v",
+  );
+  checkShortcut(
+    "cmd+shift+k",
+    makeKeyEvent("k", "KeyK", { platform: true, shift: true }),
+    "macos",
+    "shift+cmd+k",
+  );
+  checkShortcut(
+    "f8 standalone",
+    makeKeyEvent("F8", "F8"),
+    "windows",
+    "f8",
+  );
+  checkShortcut(
+    "code punctuation",
+    makeKeyEvent("+", "Equal", { control: true }),
+    "windows",
+    "ctrl+plus",
+  );
+  checkShortcut(
+    "synthetic empty code",
+    makeKeyEvent("V", "", { control: true, shift: true }),
+    "windows",
+    "ctrl+shift+v",
+  );
+
+  const esc = normalizeKeyEvent(makeKeyEvent("Escape", "Escape"), "windows");
+  check("escape cancel", esc.kind === "cancel");
+
+  const bs = normalizeKeyEvent(makeKeyEvent("Backspace", "Backspace"), "windows");
+  check("backspace clear", bs.kind === "clear");
+
+  const del = normalizeKeyEvent(makeKeyEvent("Delete", "Delete"), "macos");
+  check("delete clear", del.kind === "clear");
+
+  const singleLetter = normalizeKeyEvent(makeKeyEvent("a", "KeyA"), "windows");
+  check(
+    "single letter needs_modifier",
+    singleLetter.kind === "invalid" && singleLetter.reason === "needs_modifier",
+  );
+
+  const altF4 = normalizeKeyEvent(
+    makeKeyEvent("F4", "F4", { alt: true }),
+    "windows",
+  );
+  check(
+    "alt+f4 reserved",
+    altF4.kind === "invalid" && altF4.reason === "reserved",
+  );
+
+  const winL = normalizeKeyEvent(
+    makeKeyEvent("l", "KeyL", { platform: true }),
+    "windows",
+  );
+  check("win+l reserved", winL.kind === "invalid" && winL.reason === "reserved");
+
+  const cmdQ = normalizeKeyEvent(
+    makeKeyEvent("q", "KeyQ", { platform: true }),
+    "macos",
+  );
+  check("cmd+q reserved", cmdQ.kind === "invalid" && cmdQ.reason === "reserved");
+
+  const altGraphChar = normalizeKeyEvent(
+    makeKeyEvent("€", "KeyE", { control: true, alt: true, altGraph: true }),
+    "windows",
+  );
+  check(
+    "altGraph char ignored",
+    altGraphChar.kind === "invalid" && altGraphChar.reason === "needs_modifier",
+  );
+
+  const altGraphKey = normalizeKeyEvent(
+    makeKeyEvent("AltGraph", "AltRight", {
+      control: true,
+      alt: true,
+      altGraph: true,
+    }),
+    "windows",
+  );
+  check(
+    "altGraph modifier ignored",
+    altGraphKey.kind === "modifier_only" && altGraphKey.modifiers.length === 0,
+  );
+
+  const modPreview = normalizeKeyEvent(
+    makeKeyEvent("Shift", "ShiftLeft", { control: true, shift: true }),
+    "windows",
+  );
+  check(
+    "modifier_only preview",
+    modPreview.kind === "modifier_only" &&
+      modPreview.modifiers.join("+") === "ctrl+shift",
+  );
+
+  const unsupported = normalizeKeyEvent(
+    makeKeyEvent("CapsLock", "CapsLock"),
+    "windows",
+  );
+  check(
+    "unsupported key",
+    unsupported.kind === "invalid" && unsupported.reason === "unsupported",
+  );
+
+  check(
+    "formatShortcutDisplay fallback",
+    formatShortcutDisplay("ctrl+shift+v").length > 0 &&
+      formatShortcutDisplay("") === "",
+  );
+
+  return failures.length === 0
+    ? "Normalize: PASS (17/17)"
+    : `Normalize: FAIL (${failures.join(", ")})`;
+}
 
 function UiHarness() {
   const clickCount = signal(0);
@@ -31,6 +198,10 @@ function UiHarness() {
   const query = signal("");
   const submittedQuery = signal("");
   const dialogOpen = signal(false);
+  const shortcutValue = signal("Alt+Shift+V");
+  const recordingActive = signal(false);
+  const registrationError = signal<string | null>(null);
+  const normalizeSummary = runNormalizeKeyEventChecks();
 
   const pinboards = (): ReadonlyArray<TabItem> => [
     { id: "history", label: "History", count: 12 },
@@ -219,6 +390,44 @@ function UiHarness() {
         />
         <Text testID="empty-status" class="text-xs text-muted-foreground">
           {`Empty actions: ${emptyActionCount()}`}
+        </Text>
+      </View>
+
+      <View class="gap-2 rounded-(--radius) border border-border bg-surface-elevated p-3">
+        <View class="flex-row items-center justify-between">
+          <Text class="text-sm font-semibold text-foreground">
+            ShortcutRecorder
+          </Text>
+          <Button
+            testID="btn-toggle-reg-error"
+            variant="ghost"
+            size="sm"
+            title="Toggle Reg Error"
+            onPress={() =>
+              registrationError.update((err) =>
+                err ? null : "Shortcut could not be registered",
+              )
+            }
+          />
+        </View>
+        <ShortcutRecorder
+          testID="shortcut-recorder"
+          label="Drawer Shortcut"
+          value={shortcutValue()}
+          defaultValue="Alt+Shift+V"
+          conflictValues={["ctrl+shift+s"]}
+          registrationError={registrationError()}
+          onChange={(next) => {
+            registrationError.set(null);
+            shortcutValue.set(next);
+          }}
+          onRecordingChange={(active) => recordingActive.set(active)}
+        />
+        <Text testID="shortcut-status" class="text-xs text-muted-foreground">
+          {`Shortcut: ${shortcutValue() || "empty"} | Recording: ${recordingActive()}`}
+        </Text>
+        <Text testID="normalize-summary" class="text-xs text-muted-foreground">
+          {normalizeSummary}
         </Text>
       </View>
 

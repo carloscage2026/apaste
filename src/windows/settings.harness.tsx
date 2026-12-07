@@ -8,11 +8,16 @@ import {
   ignoredApps,
   ingestTestClip,
   initEngine,
+  isRecordingShortcut,
   isSettingsOpen,
   openSettings,
   permissionStatus,
   pinboards,
   refreshClips,
+  s3Config,
+  setShortcutRegistrationStatus,
+  shortcutRegistrationStatus,
+  syncStatus,
   togglePinClip,
   updateState,
 } from "../store";
@@ -76,13 +81,13 @@ function SettingsHarness() {
               testID="harness-settings-summary"
               class="text-xs text-muted-foreground"
             >
-              {`Theme:${appSettings().theme}|Scheme:${colorScheme()}|DirectPaste:${appSettings().direct_paste}|Plain:${appSettings().plain_text_default}|Login:${appSettings().launch_at_login}|Channel:${appSettings().update_channel}|Days:${appSettings().retention_days}|Max:${appSettings().max_items}|Hotkey:${appSettings().hotkey}|StackHotkey:${appSettings().stack_hotkey}|A11y:${permissionStatus().accessibility_granted}`}
+              {`Theme:${appSettings().theme}|Scheme:${colorScheme()}|DirectPaste:${appSettings().direct_paste}|Plain:${appSettings().plain_text_default}|Login:${appSettings().launch_at_login}|Channel:${appSettings().update_channel}|Days:${appSettings().retention_days}|Max:${appSettings().max_items}|Hotkey:${appSettings().hotkey}|StackHotkey:${appSettings().stack_hotkey}|RecordingShortcut:${isRecordingShortcut()}|HotkeyOk:${shortcutRegistrationStatus().hotkeyOk}|A11y:${permissionStatus().accessibility_granted}`}
             </Text>
             <Text
               testID="harness-collections-summary"
               class="text-xs text-muted-foreground"
             >
-              {`Ignored:${ignoredApps().map((a) => a.app_id).join(",")}|Pinboards:${pinboards().map((b) => `${b.name}:${b.item_count}`).join(",")}|Clips:${clipTotal()}|Seeded:${seeded()}|Update:${updateState().status}:${updateState().version ?? "none"}`}
+              {`Ignored:${ignoredApps().map((a) => a.app_id).join(",")}|Pinboards:${pinboards().map((b) => `${b.name}:${b.item_count}`).join(",")}|Clips:${clipTotal()}|Seeded:${seeded()}|Update:${updateState().status}:${updateState().version ?? "none"}|S3Enabled:${s3Config().enabled}|S3Bucket:${s3Config().bucket}|SyncState:${syncStatus().state}`}
             </Text>
             <View class="flex-row flex-wrap gap-2">
               <Button
@@ -102,6 +107,17 @@ function SettingsHarness() {
                 size="sm"
                 title="Close Settings Window"
                 onPress={() => closeSettings()}
+              />
+              <Button
+                testID="btn-toggle-hotkey-occupied"
+                size="sm"
+                title="Toggle Occupied"
+                onPress={() =>
+                  setShortcutRegistrationStatus(
+                    "hotkey",
+                    !shortcutRegistrationStatus().hotkeyOk,
+                  )
+                }
               />
             </View>
           </View>

@@ -175,6 +175,29 @@ describe("src/store reactive state management", () => {
 
     await app.press("id:btn-update-state");
     expect(app.texts().some((line) => line.includes("UpdateStatus: available"))).toBe(true);
+
+    // 10. Shortcut recording and registration status signals
+    expect(app.texts()).toContain("Recording: false | HotkeyOk: true | StackOk: true");
+    await app.press("id:btn-toggle-recording");
+    expect(app.texts()).toContain("Recording: true | HotkeyOk: true | StackOk: true");
+    await app.press("id:btn-set-reg-fail");
+    expect(app.texts()).toContain("Recording: true | HotkeyOk: false | StackOk: false");
+    await app.press("id:btn-toggle-recording");
+    await app.press("id:btn-set-reg-ok");
+    expect(app.texts()).toContain("Recording: false | HotkeyOk: true | StackOk: true");
+
+    // 11. S3 config persistence & secret isolation against real Rust engine
+    await app.press("id:btn-s3-save");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("S3Enabled: true") &&
+          line.includes("S3Endpoint: https://s3.example.com") &&
+          line.includes("S3Bucket: apaste-store-bucket") &&
+          line.includes("S3Secret: true") &&
+          line.includes("S3Pass: true"),
+      ),
+    );
   });
 
   test("handles pasteClip, pasteSelected, pasteByQuickIndex, copyClip, pasteNextFromStack, and malformed JSON safely", async () => {
@@ -337,5 +360,239 @@ describe("src/store reactive state management", () => {
     );
     await app.press("id:btn-clear-error");
     expect(app.texts().some((line) => line.includes("ErrorMsg: none"))).toBe(true);
+  });
+
+  test("handles S3 saveS3Config, testS3Connection, triggerSyncNow refresh, and sync errors", async () => {
+    let revision = 1;
+    let syncedClips = false;
+    let failSync = false;
+
+    const initialClip = {
+      id: "clip-local-1",
+      content_hash: "hash-local-1",
+      item_type: "text",
+      title: "Local Clip",
+      plain_text: "Local Clip",
+      rich_content: null,
+      blob_path: null,
+      thumb_path: null,
+      metadata: {
+        width: null,
+        height: null,
+        byte_size: 10,
+        file_paths: null,
+        color_hex: null,
+        domain: null,
+        language: null,
+        char_count: 10,
+        line_count: 1,
+      },
+      source_app_id: null,
+      source_app_name: null,
+      source_app_icon: null,
+      source_accent: null,
+      is_pinned: false,
+      use_count: 1,
+      created_at: 1000,
+      updated_at: 1000,
+      last_used_at: null,
+      deleted_at: null,
+      pinboard_ids: [],
+    };
+
+    const remoteClip = {
+      ...initialClip,
+      id: "clip-remote-1",
+      content_hash: "hash-remote-1",
+      title: "Synced Remote Clip",
+      plain_text: "Synced Remote Clip",
+      created_at: 2000,
+      updated_at: 2000,
+    };
+
+    const s3Cfg = {
+      enabled: false,
+      endpoint: "",
+      region: "us-east-1",
+      bucket: "",
+      prefix: "apaste/",
+      access_key_id: "",
+      force_path_style: true,
+      auto_sync_interval_mins: 0,
+      sync_on_capture: false,
+      sync_images: true,
+      max_blob_mb: 10,
+      encryption_enabled: false,
+      has_secret_key: false,
+      has_passphrase: false,
+    };
+
+    let syncState = {
+      state: "idle",
+      last_synced_at: null as number | null,
+      uploaded_count: 0,
+      downloaded_count: 0,
+      deleted_count: 0,
+      last_error: null as string | null,
+    };
+
+    const app = await open("./store.harness.tsx", {
+      platform: "macos",
+      width: 800,
+      height: 600,
+      locale: "en-US",
+      modules: {
+        "apaste-native": {
+          "APasteEngine.getRevision": () => revision,
+          "APasteEngine.init": async () =>
+            JSON.stringify({
+              data_dir: "/tmp/apaste-s3-mock",
+              revision,
+              platform: "macos",
+              accessibility_granted: false,
+              direct_paste_supported: false,
+            }),
+          "APasteEngine.queryItems": async () => {
+            const list = syncedClips ? [remoteClip, initialClip] : [initialClip];
+            return JSON.stringify({
+              items: list,
+              total: list.length,
+              revision,
+            });
+          },
+          "APasteEngine.listPinboards": async () => "[]",
+          "APasteEngine.getPasteStackState": async () =>
+            JSON.stringify({ enabled: false, items: [] }),
+          "APasteEngine.getSettings": async () =>
+            JSON.stringify({
+              hotkey: "Cmd+Shift+V",
+              stack_hotkey: "Cmd+Shift+S",
+              direct_paste: true,
+              plain_text_default: false,
+              retention_days: 30,
+              max_items: 500,
+              theme: "system",
+              launch_at_login: false,
+              update_channel: "stable",
+              sound_effects: true,
+            }),
+          "APasteEngine.listIgnoredApps": async () => "[]",
+          "APasteEngine.getPermissionStatus": async () =>
+            JSON.stringify({
+              platform: "macos",
+              accessibility_granted: false,
+              direct_paste_supported: false,
+            }),
+          "APasteEngine.getS3Config": async () => JSON.stringify(s3Cfg),
+          "APasteEngine.getSyncStatus": async () => JSON.stringify(syncState),
+          "APasteEngine.saveS3Config": async (json: string) => {
+            const input = JSON.parse(json) as {
+              enabled?: boolean;
+              endpoint?: string;
+              region?: string;
+              bucket?: string;
+              prefix?: string;
+              access_key_id?: string;
+              force_path_style?: boolean;
+              auto_sync_interval_mins?: number;
+              sync_on_capture?: boolean;
+              sync_images?: boolean;
+              max_blob_mb?: number;
+              encryption_enabled?: boolean;
+              secret_access_key?: string | null;
+              encryption_passphrase?: string | null;
+            };
+            s3Cfg.enabled = Boolean(input.enabled);
+            s3Cfg.endpoint = (input.endpoint ?? "").replace(/\/+$/, "");
+            s3Cfg.region = input.region ?? "us-east-1";
+            s3Cfg.bucket = input.bucket ?? "";
+            s3Cfg.prefix = input.prefix ?? "";
+            s3Cfg.access_key_id = input.access_key_id ?? "";
+            s3Cfg.force_path_style = Boolean(input.force_path_style);
+            s3Cfg.auto_sync_interval_mins = input.auto_sync_interval_mins ?? 0;
+            s3Cfg.sync_on_capture = Boolean(input.sync_on_capture);
+            s3Cfg.sync_images = Boolean(input.sync_images);
+            s3Cfg.max_blob_mb = input.max_blob_mb ?? 10;
+            s3Cfg.encryption_enabled = Boolean(input.encryption_enabled);
+            if (input.secret_access_key) s3Cfg.has_secret_key = true;
+            if (input.encryption_passphrase) s3Cfg.has_passphrase = true;
+            revision += 1;
+            return JSON.stringify(s3Cfg);
+          },
+          "APasteEngine.testS3Connection": async () =>
+            JSON.stringify({
+              ok: true,
+              latency_ms: 19,
+              message: "Connected to S3 bucket successfully",
+            }),
+          "APasteEngine.syncNow": async () => {
+            if (failSync) {
+              throw new Error("S3 network timeout");
+            }
+            syncedClips = true;
+            revision += 1;
+            syncState = {
+              state: "success",
+              last_synced_at: 1700000000000,
+              uploaded_count: 1,
+              downloaded_count: 1,
+              deleted_count: 0,
+              last_error: null,
+            };
+            return JSON.stringify(syncState);
+          },
+        },
+      },
+    });
+
+    await app.press("id:btn-init");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 1/1")),
+    );
+
+    await app.press("id:btn-s3-save");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("S3Enabled: true") &&
+          line.includes("S3Bucket: apaste-store-bucket") &&
+          line.includes("S3Secret: true") &&
+          line.includes("S3Pass: true"),
+      ),
+    );
+
+    await app.press("id:btn-s3-test");
+    await app.waitUntil(() =>
+      app.texts().some((line) =>
+        line.includes("TestOk: true:Connected to S3 bucket successfully"),
+      ),
+    );
+
+    await app.press("id:btn-s3-clear-test");
+    expect(app.texts().some((line) => line.includes("TestOk: none"))).toBe(true);
+
+    // triggerSyncNow updates syncStatus AND refreshes clips when downloaded_count > 0
+    await app.press("id:btn-s3-sync");
+    await app.waitUntil(
+      () =>
+        app.texts().some((line) => line.startsWith("Clips: 2/2")) &&
+        app.texts().some((line) => line.includes("Synced Remote Clip")) &&
+        app.texts().some(
+          (line) =>
+            line.includes("SyncState: success") &&
+            line.includes("SyncCounts: 1/1/0"),
+        ),
+    );
+
+    // Sync failure captures structured error in syncStatus without throwing
+    failSync = true;
+    await app.press("id:btn-s3-sync");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("SyncState: error") &&
+          line.includes("SyncErr: S3 network timeout"),
+      ),
+    );
   });
 });

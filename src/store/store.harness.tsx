@@ -11,6 +11,7 @@ import {
   clearError,
   clearHistory,
   clearPasteStack,
+  clearS3TestResult,
   clipItems,
   clipTotal,
   closeDrawer,
@@ -28,6 +29,9 @@ import {
   isDrawerOpen,
   isPasteStackEnabled,
   isPreviewOpen,
+  isRecordingShortcut,
+  isSyncingS3,
+  isTestingS3,
   loadMediaDataUrl,
   openDrawer,
   openPreview,
@@ -46,6 +50,9 @@ import {
   removeFromPasteStack,
   removeIgnoredApp,
   renameClip,
+  s3Config,
+  s3TestResult,
+  saveS3Config,
   searchQuery,
   selectIndex,
   selectNext,
@@ -54,14 +61,20 @@ import {
   selectedIndex,
   selectedType,
   setActivePinboard,
+  setRecordingShortcut,
   setSearchQuery,
   setSelectedType,
+  setShortcutRegistrationStatus,
   setUpdateState,
+  shortcutRegistrationStatus,
   statusMessage,
   syncIfRevisionChanged,
+  syncStatus,
+  testS3Connection,
   togglePasteStack,
   togglePinClip,
   togglePreview,
+  triggerSyncNow,
   updatePinboard,
   updateSettings,
   updateState,
@@ -116,6 +129,13 @@ function StoreHarness() {
       ignoredApps,
       permissionStatus,
       updateState,
+      isRecordingShortcut,
+      shortcutRegistrationStatus,
+      s3Config,
+      syncStatus,
+      s3TestResult,
+      isTestingS3,
+      isSyncingS3,
     ].every(isReadOnlyAccessor);
 
   async function handleInit() {
@@ -296,6 +316,25 @@ function StoreHarness() {
     lastPasteStatus.set(res?.paste_result.status ?? "none");
   }
 
+  async function handleSaveS3Config() {
+    await saveS3Config({
+      enabled: true,
+      endpoint: "https://s3.example.com/",
+      region: "us-east-1",
+      bucket: "apaste-store-bucket",
+      prefix: "clips/",
+      access_key_id: "AKIA_TEST",
+      force_path_style: false,
+      auto_sync_interval_mins: 15,
+      sync_on_capture: true,
+      sync_images: true,
+      max_blob_mb: 12,
+      encryption_enabled: true,
+      secret_access_key: "secret-key-val",
+      encryption_passphrase: "passphrase-val",
+    });
+  }
+
   return (
     <Scroll class="flex-1 bg-surface" contentClass="gap-3 p-4">
       <View class="gap-1 rounded-(--radius) border border-border bg-surface-elevated p-3">
@@ -326,6 +365,12 @@ function StoreHarness() {
         </Text>
         <Text testID="status-media">
           {`MediaReady: ${Boolean(lastThumbPath() && getMediaDataUrl(lastThumbPath())?.startsWith("data:image/"))}`}
+        </Text>
+        <Text testID="status-shortcut-flags">
+          {`Recording: ${isRecordingShortcut()} | HotkeyOk: ${shortcutRegistrationStatus().hotkeyOk} | StackOk: ${shortcutRegistrationStatus().stackHotkeyOk}`}
+        </Text>
+        <Text testID="status-s3">
+          {`S3Enabled: ${s3Config().enabled} | S3Endpoint: ${s3Config().endpoint} | S3Bucket: ${s3Config().bucket} | S3Secret: ${s3Config().has_secret_key} | S3Pass: ${s3Config().has_passphrase} | SyncState: ${syncStatus().state} | SyncCounts: ${syncStatus().uploaded_count}/${syncStatus().downloaded_count}/${syncStatus().deleted_count} | SyncErr: ${syncStatus().last_error ?? "none"} | TestOk: ${s3TestResult() ? `${s3TestResult()!.ok}:${s3TestResult()!.message}` : "none"}`}
         </Text>
       </View>
 
@@ -378,6 +423,47 @@ function StoreHarness() {
           testID="btn-update-state"
           title="Set Update"
           onPress={() => setUpdateState({ status: "available", version: "0.2.0" })}
+        />
+        <Button
+          testID="btn-toggle-recording"
+          title="Toggle Recording"
+          onPress={() => setRecordingShortcut(!isRecordingShortcut())}
+        />
+        <Button
+          testID="btn-set-reg-fail"
+          title="Reg Fail"
+          onPress={() => {
+            setShortcutRegistrationStatus("hotkey", false);
+            setShortcutRegistrationStatus("stack_hotkey", false);
+          }}
+        />
+        <Button
+          testID="btn-set-reg-ok"
+          title="Reg Ok"
+          onPress={() => {
+            setShortcutRegistrationStatus("hotkey", true);
+            setShortcutRegistrationStatus("stack_hotkey", true);
+          }}
+        />
+        <Button
+          testID="btn-s3-save"
+          title="Save S3"
+          onPress={() => void handleSaveS3Config()}
+        />
+        <Button
+          testID="btn-s3-test"
+          title="Test S3"
+          onPress={() => void testS3Connection()}
+        />
+        <Button
+          testID="btn-s3-clear-test"
+          title="Clear S3 Test"
+          onPress={() => clearS3TestResult()}
+        />
+        <Button
+          testID="btn-s3-sync"
+          title="Sync S3"
+          onPress={() => void triggerSyncNow()}
         />
       </View>
     </Scroll>
