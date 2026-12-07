@@ -98,6 +98,7 @@ export {
 export {
   addIgnoredApp,
   appSettings,
+  applyPermissionStatusForTest,
   ignoredApps,
   isRecordingShortcut,
   permissionStatus,
