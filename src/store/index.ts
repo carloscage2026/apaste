@@ -92,6 +92,7 @@ export {
 export {
   addIgnoredApp,
   appSettings,
+  applyPermissionStatusForTest,
   ignoredApps,
   permissionStatus,
   refreshIgnoredApps,

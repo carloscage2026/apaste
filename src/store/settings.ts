@@ -310,6 +310,13 @@ export async function requestAccessibilityPermission(): Promise<boolean> {
   }
 }
 
+/** Overrides the reactive permission status (automated tests / headless validation only). */
+export function applyPermissionStatusForTest(
+  next: Partial<PermissionStatus>,
+): void {
+  _permissionStatus.update((prev) => ({ ...prev, ...next }));
+}
+
 /** Updates reactive auto-updater status in memory for the Settings Updates tab. */
 export function setUpdateState(next: Partial<UpdateState>): void {
   _updateState.update((prev) => ({ ...prev, ...next }));

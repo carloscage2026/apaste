@@ -3,6 +3,7 @@ import { colorScheme, mount, platform, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import {
   appSettings,
+  applyPermissionStatusForTest,
   clipTotal,
   closeSettings,
   ignoredApps,
@@ -35,6 +36,12 @@ function SettingsHarness() {
   async function bootstrap(): Promise<void> {
     const info = await initEngine(makeTempDataDir());
     if (info) {
+      // Deterministic: simulate missing Accessibility permission regardless of host OS.
+      applyPermissionStatusForTest({
+        platform: platform.os,
+        accessibility_granted: false,
+        direct_paste_supported: false,
+      });
       ready.set(true);
     }
   }
