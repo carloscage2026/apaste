@@ -8,6 +8,16 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### 新增（Added）
+
+- **原生快捷键捕获与失焦恢复**：在 `ext/apaste-native` 新增底层键盘捕获钩子（Windows `WH_KEYBOARD_LL` 与 macOS `CGEventTap`）及 `ShortcutRecorder` 失焦暂停/恢复与中断提示，支持录制时拦截系统或第三方热键抢占。
+
+### 修复（Fixed）
+
+- **测试隔离**：为 `SettingsWindow` / `settings.harness.tsx` 与 `App.test.tsx` 增加原生快捷键捕获适配器隔离，确保无头 UI 测试在 Windows 宿主环境下稳定通过。
+
 ## [0.1.0] - 2026-12-07
 
 ### 新增（Added）
