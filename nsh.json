@@ -9,7 +9,8 @@
   },
   "theme": "./theme.json",
   "updater": {
-    "github": "carloscage2026/apaste"
+    "github": "carloscage2026/apaste",
+    "publicKey": "LeA7GYywqWAzQQKCdpwXp/+fEJYhxX57+NJoZiFZJts="
   },
   "dependencies": {
     "apaste-native": {
