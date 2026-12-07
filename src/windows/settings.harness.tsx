@@ -23,7 +23,14 @@ import {
   updateState,
 } from "../store";
 import { Button } from "../ui";
+import type { ShortcutCaptureAdapter } from "../ui";
 import { SettingsContent, SettingsWindow } from "./SettingsWindow";
+
+const disabledCaptureAdapter: ShortcutCaptureAdapter = {
+  start: async () => false,
+  stop: async () => undefined,
+  drain: async () => [],
+};
 
 function makeTempDataDir(): string {
   const tmpRoot =
@@ -79,9 +86,9 @@ function SettingsHarness() {
       <If when={ready()}>
         <View class="flex-1">
           <If when={!isSettingsOpen()}>
-            <SettingsContent />
+            <SettingsContent captureAdapter={disabledCaptureAdapter} />
           </If>
-          <SettingsWindow />
+          <SettingsWindow captureAdapter={disabledCaptureAdapter} />
 
           <View class="gap-1.5 border-t border-border bg-surface-elevated px-4 py-2">
             <Text

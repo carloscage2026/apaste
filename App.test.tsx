@@ -250,6 +250,9 @@ function createMockNativeModules(options: {
         accessibility_granted: options.platform === "windows",
         direct_paste_supported: options.platform === "windows",
       }),
+    "APasteEngine.startShortcutCapture": async () => false,
+    "APasteEngine.stopShortcutCapture": async () => undefined,
+    "APasteEngine.drainShortcutCaptureEvents": async () => "[]",
   };
 
   if (options.includeS3Mocks !== false) {

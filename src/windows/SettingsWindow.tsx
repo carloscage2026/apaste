@@ -1695,10 +1695,16 @@ export function SettingsContent(props: SettingsContentProps) {
   );
 }
 
+/** Props for {@link SettingsWindow}. */
+export interface SettingsWindowProps {
+  /** Optional override for native shortcut capture adapter (useful in headless tests). */
+  captureAdapter?: ShortcutCaptureAdapter;
+}
+
 /**
  * Independent Settings dialog window controlled by {@link isSettingsOpen} and {@link closeSettings}.
  */
-export function SettingsWindow() {
+export function SettingsWindow(props: SettingsWindowProps = {}) {
   const windowFocused = signal(true);
 
   effect(() => {
@@ -1731,7 +1737,10 @@ export function SettingsWindow() {
       closeOnEscape={!isRecordingShortcut()}
     >
       <If when={isSettingsOpen()}>
-        <SettingsContent windowFocused={windowFocused()} />
+        <SettingsContent
+          windowFocused={windowFocused()}
+          captureAdapter={props.captureAdapter}
+        />
       </If>
     </Window>
   );
