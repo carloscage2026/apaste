@@ -19,8 +19,9 @@ jobs:
       matrix:
         os:
           - windows-latest
-          - macos-latest
-          - ubuntu-latest
+          # Temporarily disabled to focus CI on Windows-first builds:
+          # - macos-latest
+          # - ubuntu-latest
 
     steps:
       - name: Checkout repository

@@ -71,13 +71,15 @@ aPaste 基于 `nsh` 框架内置的 `nsh/updater` 模块实现安全的客户端
 
 ### 4.2 多平台打包产物
 
-通过 `.github/workflows/release.yml` 在三端 Runner 上分别执行 `nsh package`：
+通过 `.github/workflows/release.yml` 执行 `nsh package`（当前 GitHub Actions 仅启用 **Windows** 构建矩阵，`macos-latest` 与 `ubuntu-latest` 已在工作流矩阵中以注释方式暂时禁用，需要时取消注释即可恢复）：
 
 | 平台 | 打包命令 | 产出形式 | 说明 |
 | --- | --- | --- | --- |
-| Windows | `nsh package --target windows` | `.zip` 便携归档 + Inno Setup `-setup.exe` | 需 Runner 安装 Inno Setup 6（`iscc`）；安装器支持覆盖升级并保留卸载入口 |
-| macOS | `nsh package --target macos` | `.app` 应用包 + `.tar.gz` 归档 | 包含完整原生二进制与前端资源 |
-| Linux | `nsh package --target linux` | 可执行包 + `.tar.gz` 归档 | 基于 GTK4 运行环境构建 |
+| Windows | `nsh package --target windows` | `aPaste-<ver>-windows-x86_64-setup.exe`（单文件安装器）+ `aPaste-<ver>-windows-x86_64.zip`（便携归档 / 自动更新包） | 需 Runner 安装 Inno Setup 6（`iscc.exe`）；安装器支持免管理员权限安装、覆盖升级与干净卸载。便携 `.zip` 解压后包含静态链接的 `aPaste.exe`（零 `.dll` 依赖）与同级 `nsh/` 运行时目录（含 `bundle.nshc` 与 `app.json`），**不可将裸 `aPaste.exe` 单独抽离分发或运行** |
+| macOS | `nsh package --target macos` | `aPaste-<ver>-macos-<arch>.tar.gz` / `.zip`（内含 `.app`） | 包含完整原生二进制与前端资源 |
+| Linux | `nsh package --target linux` | `aPaste-<ver>-linux-<arch>.tar.gz` | 基于 GTK4 运行环境构建 |
+
+> **Windows 产物发布红线**：`.github/workflows/release.yml` 已通过按平台白名单与防线断言确保只发布版本化的 `aPaste-<ver>-windows-x86_64-setup.exe` 与 `aPaste-<ver>-windows-x86_64.zip`，自动过滤重复的 `aPaste.zip` 并拒绝上传目录内不可单独运行的裸 `aPaste.exe`。
 
 ### 4.3 生成签名更新清单（`latest.json` 与 `latest.json.sig`）
 
@@ -87,7 +89,7 @@ aPaste 基于 `nsh` 框架内置的 `nsh/updater` 模块实现安全的客户端
 nsh update-manifest *.zip *.tar.gz \
   --notes RELEASE_NOTES.md \
   --key keys/update.secret \
-  --base-url https://github.com/apaste-app/apaste/releases/download/vX.Y.Z \
+  --base-url https://github.com/carloscage2026/apaste/releases/download/vX.Y.Z \
   -o dist
 ```
 
@@ -111,7 +113,7 @@ nsh update-manifest *.zip *.tar.gz \
 
 ### 发布前检查
 
-- [ ] `main` 分支 CI（`windows-latest`、`macos-latest`、`ubuntu-latest`）全部通过。
+- [ ] `main` 分支 CI（当前启用 `windows-latest`）全部通过。
 - [ ] Windows 实机冒烟测试通过（全局快捷键、剪贴板采集与隐私标记过滤、Direct Paste、托盘退出、升级覆盖）。
 - [ ] 所有面向用户的变更已补充到 `CHANGELOG.md`。
 
@@ -134,7 +136,7 @@ nsh update-manifest *.zip *.tar.gz \
 ### 发布后验证
 
 - [ ] 确认 GitHub Actions `Release` 工作流三端构建、`update-manifest` 签名与 Release 创建全部成功。
-- [ ] 确认 Release 页面包含 Windows（`.zip`、`-setup.exe`）、macOS（`.tar.gz`）、Linux（`.tar.gz`）以及 `latest.json`、`latest.json.sig`。
+- [ ] 确认 Release 页面包含 Windows（`aPaste-<ver>-windows-x86_64.zip`、`aPaste-<ver>-windows-x86_64-setup.exe`）以及 `latest.json`、`latest.json.sig`（若已重新启用 macOS / Linux 构建矩阵，则同步核对其 `.tar.gz` 归档）。
 - [ ] 若为 `-beta` / `-rc` 标签，核对 GitHub Release 已被标记为 **Pre-release**。
 - [ ] 在旧版本客户端实测 `checkForUpdate()` -> `downloadUpdate()` -> `installAndRestart()` / `installOnQuit()` 完整链路。
 
