@@ -9,7 +9,7 @@
   },
   "theme": "./theme.json",
   "updater": {
-    "github": "apaste-app/apaste"
+    "github": "carloscage2026/apaste"
   },
   "dependencies": {
     "apaste-native": {
