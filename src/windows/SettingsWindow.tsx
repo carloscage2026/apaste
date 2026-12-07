@@ -22,6 +22,7 @@ import {
   closeSettings,
   createPinboard,
   deletePinboard,
+  drainNativeShortcutCaptureEvents,
   errorMessage,
   ignoredApps,
   isRecordingShortcut,
@@ -38,7 +39,9 @@ import {
   saveS3Config,
   setRecordingShortcut,
   shortcutRegistrationStatus,
+  startNativeShortcutCapture,
   statusMessage,
+  stopNativeShortcutCapture,
   syncStatus,
   testS3Connection,
   triggerSyncNow,
@@ -70,7 +73,7 @@ import {
   Switch,
   Tabs,
 } from "../ui";
-import type { TabItem } from "../ui";
+import type { ShortcutCaptureAdapter, TabItem } from "../ui";
 
 /** Supported tab identifiers in the Settings window. */
 export type SettingsTabId =
@@ -84,9 +87,19 @@ export type SettingsTabId =
 export interface SettingsContentProps {
   /** Initial active tab (`"general"` by default). */
   initialTab?: SettingsTabId;
+  /** Whether the hosting Settings window currently holds OS focus. */
+  windowFocused?: boolean;
+  /** Optional override for native shortcut capture adapter (defaults to store bridge). */
+  captureAdapter?: ShortcutCaptureAdapter;
   /** Additional classes applied to the outer container. */
   class?: string;
 }
+
+const nativeShortcutCaptureAdapter: ShortcutCaptureAdapter = {
+  start: startNativeShortcutCapture,
+  stop: stopNativeShortcutCapture,
+  drain: drainNativeShortcutCaptureEvents,
+};
 
 const CHECK_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E";
@@ -318,6 +331,8 @@ function GeneralSettingsTab(props: {
   launchAtLoginChecked: () => boolean;
   onToggleLaunchAtLogin: (enabled: boolean) => void;
   onSelectTheme: (theme: ThemePreference) => void;
+  windowFocused?: boolean;
+  captureAdapter?: ShortcutCaptureAdapter;
 }) {
   const recordingHotkey = signal(false);
   const recordingStackHotkey = signal(false);
@@ -336,6 +351,7 @@ function GeneralSettingsTab(props: {
 
   cleanup(() => {
     setRecordingShortcut(false);
+    void stopNativeShortcutCapture();
   });
 
   const defaultHotkey = () =>
@@ -366,6 +382,9 @@ function GeneralSettingsTab(props: {
             errorReserved={t("settings.shortcut.reserved")}
             errorConflict={t("settings.shortcut.conflict")}
             errorUnsupported={t("settings.shortcut.unsupported")}
+            errorInterrupted={t("settings.shortcut.interrupted")}
+            windowFocused={props.windowFocused}
+            captureAdapter={props.captureAdapter}
             onChange={(hotkey) => void updateSettings({ hotkey })}
             onRecordingChange={(recording) =>
               updateRecordingState("hotkey", recording)
@@ -390,6 +409,9 @@ function GeneralSettingsTab(props: {
             errorReserved={t("settings.shortcut.reserved")}
             errorConflict={t("settings.shortcut.conflict")}
             errorUnsupported={t("settings.shortcut.unsupported")}
+            errorInterrupted={t("settings.shortcut.interrupted")}
+            windowFocused={props.windowFocused}
+            captureAdapter={props.captureAdapter}
             onChange={(stack_hotkey) => void updateSettings({ stack_hotkey })}
             onRecordingChange={(recording) =>
               updateRecordingState("stack_hotkey", recording)
@@ -1624,6 +1646,8 @@ export function SettingsContent(props: SettingsContentProps) {
               void handleToggleLaunchAtLogin(enabled)
             }
             onSelectTheme={(theme) => void handleThemeChange(theme)}
+            windowFocused={props.windowFocused}
+            captureAdapter={props.captureAdapter ?? nativeShortcutCaptureAdapter}
           />
         </If>
 
@@ -1675,8 +1699,11 @@ export function SettingsContent(props: SettingsContentProps) {
  * Independent Settings dialog window controlled by {@link isSettingsOpen} and {@link closeSettings}.
  */
 export function SettingsWindow() {
+  const windowFocused = signal(true);
+
   effect(() => {
     if (isSettingsOpen()) {
+      windowFocused.set(true);
       void refreshPermissionStatus();
     }
   });
@@ -1687,9 +1714,14 @@ export function SettingsWindow() {
       kind="dialog"
       title={t("settings.title")}
       open={isSettingsOpen()}
+      onFocusChange={({ focused }) => {
+        windowFocused.set(focused);
+      }}
       onOpenChange={({ open }) => {
         if (!open) {
+          windowFocused.set(false);
           setRecordingShortcut(false);
+          void stopNativeShortcutCapture();
           closeSettings();
         }
       }}
@@ -1699,7 +1731,7 @@ export function SettingsWindow() {
       closeOnEscape={!isRecordingShortcut()}
     >
       <If when={isSettingsOpen()}>
-        <SettingsContent />
+        <SettingsContent windowFocused={windowFocused()} />
       </If>
     </Window>
   );

@@ -1,4 +1,4 @@
-import { keymap, platform, signal, Text, View } from "nsh";
+import { cleanup, effect, keymap, platform, signal, Text, View } from "nsh";
 import type { KeyEvent, OS, ViewRef } from "nsh";
 import { Badge } from "./Badge";
 import { Button } from "./Button";
@@ -13,6 +13,31 @@ export type NormalizedKeyResult =
   | { kind: "modifier_only"; modifiers: string[] }
   | { kind: "invalid"; reason: ShortcutInvalidReason }
   | { kind: "shortcut"; canonical: string; display: string };
+
+/** Hardware key event delivered by an optional native OS keyboard capture hook. */
+export interface CapturedKeyEvent {
+  kind: "keyDown" | "keyUp";
+  code: string;
+  key: string;
+  repeat: boolean;
+  modifiers: {
+    control: boolean;
+    alt: boolean;
+    shift: boolean;
+    platform: boolean;
+    altGraph: boolean;
+  };
+}
+
+/** Optional native keyboard hook adapter injected by desktop windows while recording. */
+export interface ShortcutCaptureAdapter {
+  /** Starts OS-level keyboard interception; returns `true` when active. */
+  start: () => Promise<boolean>;
+  /** Stops OS-level keyboard interception cleanly. */
+  stop: () => Promise<void>;
+  /** Drains queued hardware key events captured since the previous poll. */
+  drain: () => Promise<CapturedKeyEvent[]>;
+}
 
 /** Props for {@link ShortcutRecorder}. */
 export interface ShortcutRecorderProps {
@@ -42,6 +67,12 @@ export interface ShortcutRecorderProps {
   errorConflict?: string;
   /** Error text when an unsupported key is pressed. */
   errorUnsupported?: string;
+  /** Hint shown when recording was interrupted by OS/external shortcut stealing focus. */
+  errorInterrupted?: string;
+  /** Whether the host window currently holds OS keyboard focus (defaults to `true`). */
+  windowFocused?: boolean;
+  /** Optional native low-level keyboard hook adapter to intercept external shortcuts. */
+  captureAdapter?: ShortcutCaptureAdapter;
   /** Disables recording, clearing, and resetting. */
   disabled?: boolean;
   /** Accessible name override for screen readers. */
@@ -67,6 +98,10 @@ const DEFAULT_ERROR_NEEDS_MODIFIER =
 const DEFAULT_ERROR_RESERVED = "This shortcut is reserved by the system";
 const DEFAULT_ERROR_CONFLICT = "This shortcut is already used by another action";
 const DEFAULT_ERROR_UNSUPPORTED = "This key cannot be used as a global shortcut";
+const DEFAULT_ERROR_INTERRUPTED =
+  "Previous shortcut may have been intercepted by the system or another app — press another key combination";
+const NATIVE_CAPTURE_POLL_MS = 25;
+const BLUR_DEFER_MS = 30;
 
 const APPLE_RESERVED_SHORTCUTS = new Set([
   "cmd+q",
@@ -626,22 +661,57 @@ export function normalizeKeyEvent(e: KeyEvent, os: OS): NormalizedKeyResult {
  */
 export function ShortcutRecorder(props: ShortcutRecorderProps) {
   const recording = signal(false);
+  const suspendedByWindowBlur = signal(false);
+  const nativeCaptureActive = signal(false);
   const activeModifiers = signal<string[]>([]);
   const validationError = signal<
-    ShortcutInvalidReason | "conflict" | null
+    ShortcutInvalidReason | "conflict" | "interrupted" | null
   >(null);
 
   let recorderRef: ViewRef | undefined;
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastReportedActive = false;
 
-  const setRecording = (next: boolean) => {
-    if (recording() === next) {
+  const isWindowFocused = () => props.windowFocused !== false;
+  const isActivelyRecording = () => recording() && !suspendedByWindowBlur();
+
+  const clearBlurTimer = () => {
+    if (blurTimer !== undefined) {
+      clearTimeout(blurTimer);
+      blurTimer = undefined;
+    }
+  };
+
+  const syncRecordingChange = () => {
+    const active = isActivelyRecording();
+    if (active === lastReportedActive) {
       return;
     }
-    recording.set(next);
+    lastReportedActive = active;
+    props.onRecordingChange?.(active);
+  };
+
+  const setRecording = (next: boolean) => {
+    clearBlurTimer();
     if (!next) {
+      suspendedByWindowBlur.set(false);
       activeModifiers.set([]);
     }
-    props.onRecordingChange?.(next);
+    if (recording() !== next) {
+      recording.set(next);
+    }
+    syncRecordingChange();
+  };
+
+  const suspendForWindowBlur = () => {
+    clearBlurTimer();
+    if (!recording()) {
+      return;
+    }
+    activeModifiers.set([]);
+    suspendedByWindowBlur.set(true);
+    validationError.set("interrupted");
+    syncRecordingChange();
   };
 
   const placeholderText = () => props.placeholder ?? DEFAULT_PLACEHOLDER;
@@ -680,6 +750,9 @@ export function ShortcutRecorder(props: ShortcutRecorderProps) {
     if (err === "unsupported") {
       return props.errorUnsupported ?? DEFAULT_ERROR_UNSUPPORTED;
     }
+    if (err === "interrupted") {
+      return props.errorInterrupted ?? DEFAULT_ERROR_INTERRUPTED;
+    }
     if (
       props.value.trim().length > 0 &&
       hasShortcutConflict(props.value, props.conflictValues, platform.os)
@@ -696,8 +769,10 @@ export function ShortcutRecorder(props: ShortcutRecorderProps) {
     if (props.disabled) {
       return;
     }
+    clearBlurTimer();
     validationError.set(null);
     activeModifiers.set([]);
+    suspendedByWindowBlur.set(false);
     setRecording(true);
     recorderRef?.focus();
   };
@@ -722,8 +797,8 @@ export function ShortcutRecorder(props: ShortcutRecorderProps) {
     props.onChange(props.defaultValue);
   };
 
-  const handleKeyDown = (e: KeyEvent) => {
-    if (!recording() || props.disabled || e.repeat) {
+  const processKeyDown = (e: KeyEvent) => {
+    if (!isActivelyRecording() || props.disabled || e.repeat) {
       return;
     }
 
@@ -765,8 +840,8 @@ export function ShortcutRecorder(props: ShortcutRecorderProps) {
     setRecording(false);
   };
 
-  const handleKeyUp = (e: KeyEvent) => {
-    if (!recording() || props.disabled) {
+  const processKeyUp = (e: KeyEvent) => {
+    if (!isActivelyRecording() || props.disabled) {
       return;
     }
 
@@ -788,11 +863,146 @@ export function ShortcutRecorder(props: ShortcutRecorderProps) {
     activeModifiers.set([]);
   };
 
-  const handleBlur = () => {
-    activeModifiers.set([]);
-    validationError.set(null);
-    setRecording(false);
+  const handleKeyDown = (e: KeyEvent) => {
+    if (nativeCaptureActive()) {
+      return;
+    }
+    processKeyDown(e);
   };
+
+  const handleKeyUp = (e: KeyEvent) => {
+    if (nativeCaptureActive()) {
+      return;
+    }
+    processKeyUp(e);
+  };
+
+  const handleBlur = () => {
+    if (!recording()) {
+      return;
+    }
+    if (!isWindowFocused()) {
+      suspendForWindowBlur();
+      return;
+    }
+    // Defer internal blur slightly so OS window deactivation (which may emit View.onBlur
+    // immediately before Window.onFocusChange(false)) suspends cleanly instead of cancelling.
+    clearBlurTimer();
+    blurTimer = setTimeout(() => {
+      blurTimer = undefined;
+      if (!recording()) {
+        return;
+      }
+      if (!isWindowFocused()) {
+        suspendForWindowBlur();
+        return;
+      }
+      validationError.set(null);
+      setRecording(false);
+    }, BLUR_DEFER_MS);
+  };
+
+  effect(() => {
+    const focused = isWindowFocused();
+    if (!recording()) {
+      return;
+    }
+    if (!focused) {
+      suspendForWindowBlur();
+    } else if (suspendedByWindowBlur()) {
+      suspendedByWindowBlur.set(false);
+      syncRecordingChange();
+      recorderRef?.focus();
+    }
+  });
+
+  effect(() => {
+    const adapter = props.captureAdapter;
+    if (!adapter || !isActivelyRecording() || props.disabled) {
+      nativeCaptureActive.set(false);
+      return;
+    }
+
+    let disposed = false;
+    let draining = false;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+
+    const toKeyEvent = (ev: CapturedKeyEvent): KeyEvent => ({
+      key: ev.key,
+      code: ev.code,
+      repeat: ev.repeat,
+      modifiers: ev.modifiers,
+      defaultPrevented: true,
+    });
+
+    void adapter
+      .start()
+      .then((started) => {
+        if (disposed) {
+          if (started) {
+            void adapter.stop();
+          }
+          return;
+        }
+        if (!started) {
+          nativeCaptureActive.set(false);
+          return;
+        }
+        nativeCaptureActive.set(true);
+        pollTimer = setInterval(() => {
+          if (disposed || draining || !isActivelyRecording()) {
+            return;
+          }
+          draining = true;
+          void adapter
+            .drain()
+            .then((events) => {
+              if (disposed) {
+                return;
+              }
+              for (const ev of events) {
+                if (!isActivelyRecording()) {
+                  break;
+                }
+                const keyEvent = toKeyEvent(ev);
+                if (ev.kind === "keyDown") {
+                  processKeyDown(keyEvent);
+                } else {
+                  processKeyUp(keyEvent);
+                }
+              }
+            })
+            .catch(() => {
+              // Ignore transient native drain errors and keep fallback active.
+            })
+            .finally(() => {
+              draining = false;
+            });
+        }, NATIVE_CAPTURE_POLL_MS);
+      })
+      .catch(() => {
+        if (!disposed) {
+          nativeCaptureActive.set(false);
+        }
+      });
+
+    cleanup(() => {
+      disposed = true;
+      if (pollTimer !== undefined) {
+        clearInterval(pollTimer);
+      }
+      nativeCaptureActive.set(false);
+      void adapter.stop();
+    });
+  });
+
+  cleanup(() => {
+    clearBlurTimer();
+    if (lastReportedActive) {
+      lastReportedActive = false;
+      props.onRecordingChange?.(false);
+    }
+  });
 
   return (
     <View
@@ -823,7 +1033,7 @@ export function ShortcutRecorder(props: ShortcutRecorderProps) {
               ? modifierPreviewText() || recordingHintText()
               : displayText() || placeholderText(),
           }}
-          captureKeys={recording() ? "all" : "none"}
+          captureKeys={isActivelyRecording() ? "all" : "none"}
           onPress={() => startRecording()}
           onKeyDown={(e) => handleKeyDown(e)}
           onKeyUp={(e) => handleKeyUp(e)}

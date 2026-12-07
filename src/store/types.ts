@@ -224,3 +224,18 @@ export interface ShortcutRegistrationStatus {
   hotkeyOk: boolean;
   stackHotkeyOk: boolean;
 }
+
+/** Hardware key transition captured by the native OS keyboard hook while recording a shortcut. */
+export interface CapturedNativeKeyEvent {
+  kind: "keyDown" | "keyUp";
+  code: string;
+  key: string;
+  repeat: boolean;
+  modifiers: {
+    control: boolean;
+    alt: boolean;
+    shift: boolean;
+    platform: boolean;
+    altGraph: boolean;
+  };
+}

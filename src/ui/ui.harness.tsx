@@ -14,7 +14,11 @@ import {
   formatShortcutDisplay,
   normalizeKeyEvent,
 } from "./index";
-import type { TabItem } from "./index";
+import type {
+  CapturedKeyEvent,
+  ShortcutCaptureAdapter,
+  TabItem,
+} from "./index";
 
 const SEARCH_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cpath d='m21 21-4.3-4.3'/%3E%3C/svg%3E";
@@ -201,7 +205,33 @@ function UiHarness() {
   const shortcutValue = signal("Alt+Shift+V");
   const recordingActive = signal(false);
   const registrationError = signal<string | null>(null);
+  const windowFocused = signal(true);
+  const nativeCaptureEnabled = signal(false);
+  const nativeCaptureStarts = signal(0);
+  const nativeCaptureStops = signal(0);
+  const queuedNativeEvents: CapturedKeyEvent[] = [];
   const normalizeSummary = runNormalizeKeyEventChecks();
+
+  const mockCaptureAdapter: ShortcutCaptureAdapter = {
+    start: async () => {
+      if (!nativeCaptureEnabled()) {
+        return false;
+      }
+      nativeCaptureStarts.update((n) => n + 1);
+      return true;
+    },
+    stop: async () => {
+      if (nativeCaptureEnabled()) {
+        nativeCaptureStops.update((n) => n + 1);
+      }
+    },
+    drain: async () => {
+      if (queuedNativeEvents.length === 0) {
+        return [];
+      }
+      return queuedNativeEvents.splice(0, queuedNativeEvents.length);
+    },
+  };
 
   const pinboards = (): ReadonlyArray<TabItem> => [
     { id: "history", label: "History", count: 12 },
@@ -394,21 +424,59 @@ function UiHarness() {
       </View>
 
       <View class="gap-2 rounded-(--radius) border border-border bg-surface-elevated p-3">
-        <View class="flex-row items-center justify-between">
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
           <Text class="text-sm font-semibold text-foreground">
             ShortcutRecorder
           </Text>
-          <Button
-            testID="btn-toggle-reg-error"
-            variant="ghost"
-            size="sm"
-            title="Toggle Reg Error"
-            onPress={() =>
-              registrationError.update((err) =>
-                err ? null : "Shortcut could not be registered",
-              )
-            }
-          />
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <Button
+              testID="btn-toggle-reg-error"
+              variant="ghost"
+              size="sm"
+              title="Toggle Reg Error"
+              onPress={() =>
+                registrationError.update((err) =>
+                  err ? null : "Shortcut could not be registered",
+                )
+              }
+            />
+            <Button
+              testID="btn-toggle-window-focus"
+              variant="ghost"
+              size="sm"
+              title="Toggle Window Focus"
+              onPress={() => windowFocused.update((v) => !v)}
+            />
+            <Button
+              testID="btn-toggle-native-capture"
+              variant="ghost"
+              size="sm"
+              title="Toggle Native Capture"
+              onPress={() => nativeCaptureEnabled.update((v) => !v)}
+            />
+            <View
+              testID="btn-emit-native-shortcut"
+              focusable={false}
+              onPress={() => {
+                queuedNativeEvents.push({
+                  kind: "keyDown",
+                  code: "KeyP",
+                  key: "p",
+                  repeat: false,
+                  modifiers: {
+                    control: true,
+                    alt: true,
+                    shift: false,
+                    platform: false,
+                    altGraph: false,
+                  },
+                });
+              }}
+              class="rounded-(--radius) border border-border bg-surface px-2 py-1"
+            >
+              <Text class="text-xs text-foreground">Emit Native Shortcut</Text>
+            </View>
+          </View>
         </View>
         <ShortcutRecorder
           testID="shortcut-recorder"
@@ -417,6 +485,8 @@ function UiHarness() {
           defaultValue="Alt+Shift+V"
           conflictValues={["ctrl+shift+s"]}
           registrationError={registrationError()}
+          windowFocused={windowFocused()}
+          captureAdapter={mockCaptureAdapter}
           onChange={(next) => {
             registrationError.set(null);
             shortcutValue.set(next);
@@ -425,6 +495,12 @@ function UiHarness() {
         />
         <Text testID="shortcut-status" class="text-xs text-muted-foreground">
           {`Shortcut: ${shortcutValue() || "empty"} | Recording: ${recordingActive()}`}
+        </Text>
+        <Text
+          testID="shortcut-native-status"
+          class="text-xs text-muted-foreground"
+        >
+          {`WinFocused: ${windowFocused()} | NativeOn: ${nativeCaptureEnabled()} | Starts: ${nativeCaptureStarts()} | Stops: ${nativeCaptureStops()}`}
         </Text>
         <Text testID="normalize-summary" class="text-xs text-muted-foreground">
           {normalizeSummary}

@@ -34,8 +34,8 @@ use crate::{
         PasteStackState, QueryParams, QueryResult, SaveS3ConfigInput, SyncStatus,
     },
     platform::{
-        ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, WatcherHandle, create_backend,
-        should_skip_snapshot,
+        CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, PlatformBackend,
+        ShortcutCaptureHandle, WatcherHandle, create_backend, should_skip_snapshot,
     },
     stack::PasteStack,
     sync::credentials::{CredentialStore, ENCRYPTION_PASSPHRASE, SECRET_ACCESS_KEY},
@@ -86,6 +86,18 @@ impl WatcherRuntime {
     }
 }
 
+struct ShortcutCaptureRuntime {
+    handle: Box<dyn ShortcutCaptureHandle>,
+    rx: mpsc::Receiver<CapturedKeyEvent>,
+}
+
+impl ShortcutCaptureRuntime {
+    fn shutdown(self) {
+        self.handle.stop();
+        drop(self.handle);
+    }
+}
+
 /// Shared native engine state holding SQLite DB, media store, Paste Stack, and platform backend.
 pub struct EngineState {
     data_dir: PathBuf,
@@ -96,6 +108,7 @@ pub struct EngineState {
     revision: Arc<AtomicU64>,
     publish_global_revision: bool,
     watcher: Mutex<Option<WatcherRuntime>>,
+    shortcut_capture: Mutex<Option<ShortcutCaptureRuntime>>,
     credentials: CredentialStore,
     sync_in_progress: AtomicBool,
     sync_status: Mutex<SyncStatus>,
@@ -146,6 +159,7 @@ impl EngineState {
             revision,
             publish_global_revision,
             watcher: Mutex::new(None),
+            shortcut_capture: Mutex::new(None),
             credentials,
             sync_in_progress: AtomicBool::new(false),
             sync_status: Mutex::new(initial_sync_status),
@@ -187,6 +201,59 @@ impl EngineState {
         } else {
             Ok(false)
         }
+    }
+
+    fn start_shortcut_capture_inner(&self) -> Result<bool, String> {
+        let mut guard = self
+            .shortcut_capture
+            .lock()
+            .map_err(|_| "shortcut capture lock poisoned".to_owned())?;
+        if guard.is_some() {
+            return Ok(true);
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<CapturedKeyEvent>(64);
+        let on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync> = Arc::new(move |ev| {
+            let _ = tx.try_send(ev);
+        });
+
+        let Some(handle) = self
+            .backend
+            .start_shortcut_capture(on_event)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+
+        *guard = Some(ShortcutCaptureRuntime { handle, rx });
+        Ok(true)
+    }
+
+    fn stop_shortcut_capture_inner(&self) -> Result<bool, String> {
+        let mut guard = self
+            .shortcut_capture
+            .lock()
+            .map_err(|_| "shortcut capture lock poisoned".to_owned())?;
+        if let Some(runtime) = guard.take() {
+            runtime.shutdown();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn drain_shortcut_capture_events_inner(&self) -> Result<Vec<CapturedKeyEvent>, String> {
+        let guard = self
+            .shortcut_capture
+            .lock()
+            .map_err(|_| "shortcut capture lock poisoned".to_owned())?;
+        let mut events = Vec::new();
+        if let Some(runtime) = guard.as_ref() {
+            while let Ok(ev) = runtime.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        Ok(events)
     }
 
     fn start_watcher_inner(self: &Arc<Self>) -> Result<bool, String> {
@@ -1421,6 +1488,34 @@ impl APasteEngine {
         })
         .await
     }
+
+    /// Starts an OS-level low-level keyboard hook for shortcut recording (`WH_KEYBOARD_LL` on Windows, `CGEventTap` on macOS).
+    pub async fn start_shortcut_capture() -> Result<bool, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            state.start_shortcut_capture_inner()
+        })
+        .await
+    }
+
+    /// Stops any active OS-level shortcut capture hook and releases its resources.
+    pub async fn stop_shortcut_capture() -> Result<bool, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            state.stop_shortcut_capture_inner()
+        })
+        .await
+    }
+
+    /// Drains queued hardware key events captured by the active shortcut hook as a JSON array.
+    pub async fn drain_shortcut_capture_events() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let events = state.drain_shortcut_capture_events_inner()?;
+            serde_json::to_string(&events).map_err(|e| e.to_string())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -1653,6 +1748,11 @@ mod tests {
         let err_status_json = APasteEngine::get_sync_status().await.unwrap();
         let err_status: SyncStatus = serde_json::from_str(&err_status_json).unwrap();
         assert_eq!(err_status.state, "error");
+
+        // Shortcut capture drain & stop are safe and idempotent even when no hook is active
+        let drained_empty = APasteEngine::drain_shortcut_capture_events().await.unwrap();
+        assert_eq!(drained_empty, "[]");
+        assert!(!APasteEngine::stop_shortcut_capture().await.unwrap());
 
         // Clean shutdown of any state before tempdir drops
         let _ = APasteEngine::stop_watcher().await.unwrap();

@@ -6,12 +6,16 @@ use thiserror::Error;
 
 use crate::model::{IgnoredApp, PasteResult, PermissionStatus};
 
+pub mod keycodes;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+
+pub use keycodes::{CapturedKeyEvent, CapturedKeyModifiers};
 
 /// Snapshot of system clipboard state and source application context at capture time.
 #[derive(Debug, Clone, Default)]
@@ -66,6 +70,12 @@ pub trait WatcherHandle: Send + Sync {
     fn stop(&self);
 }
 
+/// Handle controlling a running OS-level low-level keyboard capture hook.
+pub trait ShortcutCaptureHandle: Send + Sync {
+    /// Stops the keyboard capture hook and joins its background thread.
+    fn stop(&self);
+}
+
 /// Abstraction implemented by each OS backend (`windows`, `macos`, `linux`).
 pub trait PlatformBackend: Send + Sync {
     /// Returns current Accessibility / Direct Paste capability status.
@@ -91,6 +101,14 @@ pub trait PlatformBackend: Send + Sync {
         &self,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn WatcherHandle>, PlatformError>;
+
+    /// Starts an OS-level low-level keyboard capture hook while recording a shortcut.
+    ///
+    /// Returns `Ok(None)` when the current platform or permissions do not support interception.
+    fn start_shortcut_capture(
+        &self,
+        on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
+    ) -> Result<Option<Box<dyn ShortcutCaptureHandle>>, PlatformError>;
 }
 
 /// Instantiates the platform backend for the current target OS.
@@ -419,6 +437,13 @@ impl PlatformBackend for FallbackBackend {
         _on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn WatcherHandle>, PlatformError> {
         Ok(Box::new(NoopWatcher))
+    }
+
+    fn start_shortcut_capture(
+        &self,
+        _on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
+    ) -> Result<Option<Box<dyn ShortcutCaptureHandle>>, PlatformError> {
+        Ok(None)
     }
 }
 

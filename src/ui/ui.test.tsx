@@ -252,4 +252,54 @@ describe("src/ui design system", () => {
     expect(app.shows("id:shortcut-recorder-error")).toBe(true);
     expect(app.texts()).toContain("Shortcut could not be registered");
   });
+
+  test("ShortcutRecorder suspends on window focus loss, auto-resumes on refocus, and consumes native capture adapter events", async () => {
+    const app = await open("./ui.harness.tsx", {
+      platform: "linux",
+      width: 920,
+      height: 1000,
+    });
+
+    // Start recording, then simulate external OS shortcut stealing window focus
+    await app.press("id:shortcut-recorder");
+    expect(app.texts()).toContain("Shortcut: Alt+Shift+V | Recording: true");
+
+    await app.press("id:btn-toggle-window-focus");
+    await app.waitUntil(() =>
+      app.texts().includes("Shortcut: Alt+Shift+V | Recording: false"),
+    );
+    expect(app.shows("id:shortcut-recorder-error")).toBe(true);
+    expect(app.texts()).toContain(
+      "Previous shortcut may have been intercepted by the system or another app — press another key combination",
+    );
+
+    // Returning focus to the window automatically resumes recording & refocuses the recorder
+    await app.press("id:btn-toggle-window-focus");
+    await app.waitUntil(() =>
+      app.texts().includes("Shortcut: Alt+Shift+V | Recording: true"),
+    );
+    await app.keyboard.press("ctrl+alt+j");
+    await app.waitUntil(() =>
+      app.texts().includes("Shortcut: ctrl+alt+j | Recording: false"),
+    );
+    expect(app.shows("id:shortcut-recorder-error")).toBe(false);
+
+    // Enable mock native capture adapter, start recording, emit native key event, verify stop cleanup
+    await app.press("id:btn-toggle-native-capture");
+    await app.press("id:shortcut-recorder");
+    await app.waitUntil(() =>
+      app
+        .texts()
+        .some((line) => line.includes("NativeOn: true | Starts: 1")),
+    );
+
+    await app.press("id:btn-emit-native-shortcut");
+    await app.waitUntil(
+      () =>
+        app.texts().includes("Shortcut: ctrl+alt+p | Recording: false") &&
+        app
+          .texts()
+          .some((line) => line.includes("Starts: 1 | Stops: 1")),
+    );
+  });
 });

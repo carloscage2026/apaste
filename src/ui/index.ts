@@ -28,7 +28,9 @@ export {
   normalizeKeyEvent,
 } from "./ShortcutRecorder";
 export type {
+  CapturedKeyEvent,
   NormalizedKeyResult,
+  ShortcutCaptureAdapter,
   ShortcutInvalidReason,
   ShortcutRecorderProps,
 } from "./ShortcutRecorder";

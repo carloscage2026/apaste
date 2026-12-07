@@ -6,7 +6,7 @@ use std::{
     mem::size_of,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         mpsc,
     },
@@ -17,7 +17,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM,
+            BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT,
+            WPARAM,
         },
         System::{
             DataExchange::{
@@ -30,23 +31,26 @@ use windows::{
             },
             Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
             Threading::{
-                AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
-                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+                PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
             },
         },
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-                KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
-                VK_SHIFT, VK_V,
+                KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+                VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+                VK_V,
             },
             Shell::{DROPFILES, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow,
-                MSG, PostMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_USER, WNDCLASS_STYLES,
-                WNDCLASSW,
+                CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK,
+                HWND_MESSAGE, IsWindow, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+                PostMessageW, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
+                SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASS_STYLES, WNDCLASSW,
             },
         },
     },
@@ -56,10 +60,157 @@ use windows::{
 use crate::{
     model::{PasteResult, PermissionStatus},
     platform::{
-        ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, PlatformError, WatcherHandle,
-        dib_to_png, extract_cf_html, png_to_dib, wrap_cf_html,
+        CapturedKeyEvent, CapturedKeyModifiers, ClipboardSnapshot, ClipboardWritePayload,
+        PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle, dib_to_png,
+        extract_cf_html,
+        keycodes::{code_to_fallback_key, is_modifier_code, windows_vk_to_code},
+        png_to_dib, wrap_cf_html,
     },
 };
+
+type ShortcutEventCallback = Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>;
+
+static WINDOWS_CAPTURE_CALLBACK: OnceLock<Mutex<Option<ShortcutEventCallback>>> = OnceLock::new();
+
+fn capture_callback_slot() -> &'static Mutex<Option<ShortcutEventCallback>> {
+    WINDOWS_CAPTURE_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+struct WindowsShortcutCapture {
+    stop_flag: Arc<AtomicBool>,
+    hook_tid: Arc<AtomicU32>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ShortcutCaptureHandle for WindowsShortcutCapture {
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = capture_callback_slot().lock() {
+            *guard = None;
+        }
+        let tid = self.hook_tid.load(Ordering::SeqCst);
+        if tid != 0 {
+            let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+impl Drop for WindowsShortcutCapture {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+}
+
+fn is_current_process_foreground() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return false;
+    }
+    let mut fg_pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+    fg_pid != 0 && fg_pid == unsafe { GetCurrentProcessId() }
+}
+
+unsafe extern "system" fn ll_keyboard_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code != HC_ACTION as i32 {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    let info = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
+    if (info.flags.0 & LLKHF_INJECTED.0) != 0 {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    if !is_current_process_foreground() {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    let msg = w_param.0 as u32;
+    let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+    if !is_down && !is_up {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    let extended = (info.flags.0 & LLKHF_EXTENDED.0) != 0;
+    let Some(code) = windows_vk_to_code(info.vkCode, extended) else {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    };
+
+    let lctrl = is_vk_down(VK_LCONTROL);
+    let rctrl = is_vk_down(VK_RCONTROL);
+    let lalt = is_vk_down(VK_LMENU);
+    let ralt = is_vk_down(VK_RMENU);
+    let lshift = is_vk_down(VK_LSHIFT);
+    let rshift = is_vk_down(VK_RSHIFT);
+    let lwin = is_vk_down(VK_LWIN);
+    let rwin = is_vk_down(VK_RWIN);
+
+    let mut control = lctrl || rctrl || is_vk_down(VK_CONTROL);
+    let mut alt = lalt || ralt || is_vk_down(VK_MENU);
+    let mut shift = lshift || rshift || is_vk_down(VK_SHIFT);
+    let mut platform = lwin || rwin;
+
+    match code {
+        "ControlLeft" | "ControlRight" => control = is_down,
+        "AltLeft" | "AltRight" => alt = is_down,
+        "ShiftLeft" | "ShiftRight" => shift = is_down,
+        "MetaLeft" | "MetaRight" => platform = is_down,
+        _ => {}
+    }
+
+    let alt_graph = ralt && lctrl;
+    let event = CapturedKeyEvent {
+        kind: if is_down {
+            "keyDown".to_owned()
+        } else {
+            "keyUp".to_owned()
+        },
+        code: code.to_owned(),
+        key: code_to_fallback_key(code).to_owned(),
+        repeat: false,
+        modifiers: CapturedKeyModifiers {
+            control,
+            alt,
+            shift,
+            platform,
+            alt_graph,
+        },
+    };
+
+    let callback = capture_callback_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(cb) = callback {
+        cb(event);
+    }
+
+    let is_mod = is_modifier_code(code);
+    let is_win_key = matches!(code, "MetaLeft" | "MetaRight");
+    // Always pass through modifier key releases (and non-Win modifier presses) so Windows
+    // never leaves stuck modifier state. Swallow non-modifier keys and Win key-downs to
+    // prevent other apps' RegisterHotKey bindings and the Start menu from stealing focus.
+    if is_up && is_mod {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+    if is_down && is_mod && !is_win_key {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    LRESULT(1)
+}
 
 const WM_STOP_WATCHER: u32 = WM_USER + 1;
 
@@ -385,6 +536,80 @@ impl PlatformBackend for WindowsBackend {
                 Err(PlatformError::Clipboard(format!(
                     "Win32 watcher startup channel closed: {e}"
                 )))
+            }
+        }
+    }
+
+    fn start_shortcut_capture(
+        &self,
+        on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
+    ) -> Result<Option<Box<dyn ShortcutCaptureHandle>>, PlatformError> {
+        if let Ok(mut guard) = capture_callback_slot().lock() {
+            *guard = Some(on_event);
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let hook_tid = Arc::new(AtomicU32::new(0));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+
+        let stop_clone = Arc::clone(&stop_flag);
+        let tid_clone = Arc::clone(&hook_tid);
+
+        let handle = thread::Builder::new()
+            .name("apaste-win32-shortcut-capture".to_owned())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                tid_clone.store(tid, Ordering::SeqCst);
+
+                let hook = match unsafe {
+                    SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(ll_keyboard_proc),
+                        HINSTANCE::default(),
+                        0,
+                    )
+                } {
+                    Ok(h) => h,
+                    Err(_) => {
+                        tid_clone.store(0, Ordering::SeqCst);
+                        let _ = ready_tx.send(false);
+                        return;
+                    }
+                };
+
+                let _ = ready_tx.send(true);
+
+                let mut msg = MSG::default();
+                while !stop_clone.load(Ordering::SeqCst) {
+                    let res = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+                    if res.0 <= 0 {
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                let _ = unsafe { UnhookWindowsHookEx(hook) };
+                tid_clone.store(0, Ordering::SeqCst);
+            })
+            .map_err(|e| {
+                PlatformError::Clipboard(format!("failed to spawn Win32 shortcut capture: {e}"))
+            })?;
+
+        match ready_rx.recv() {
+            Ok(true) => Ok(Some(Box::new(WindowsShortcutCapture {
+                stop_flag,
+                hook_tid,
+                handle: Some(handle),
+            }))),
+            Ok(false) | Err(_) => {
+                if let Ok(mut guard) = capture_callback_slot().lock() {
+                    *guard = None;
+                }
+                let _ = handle.join();
+                Ok(None)
             }
         }
     }

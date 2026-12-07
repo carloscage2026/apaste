@@ -2,6 +2,7 @@ import { platform, signal } from "nsh";
 import { APasteEngine } from "apaste-native";
 import type {
   AppSettings,
+  CapturedNativeKeyEvent,
   IgnoredApp,
   PermissionStatus,
   ShortcutRegistrationStatus,
@@ -352,4 +353,71 @@ export function setShortcutRegistrationStatus(
     ...prev,
     ...(field === "hotkey" ? { hotkeyOk: ok } : { stackHotkeyOk: ok }),
   }));
+}
+
+function isCapturedNativeKeyEvent(
+  value: unknown,
+): value is CapturedNativeKeyEvent {
+  if (!isRecord(value) || !isRecord(value.modifiers)) {
+    return false;
+  }
+  const mods = value.modifiers;
+  return (
+    (value.kind === "keyDown" || value.kind === "keyUp") &&
+    typeof value.code === "string" &&
+    typeof value.key === "string" &&
+    typeof value.repeat === "boolean" &&
+    typeof mods.control === "boolean" &&
+    typeof mods.alt === "boolean" &&
+    typeof mods.shift === "boolean" &&
+    typeof mods.platform === "boolean" &&
+    typeof mods.altGraph === "boolean"
+  );
+}
+
+/**
+ * Starts the native OS low-level keyboard hook (`WH_KEYBOARD_LL` on Windows,
+ * `CGEventTap` on macOS) so external hotkeys cannot steal focus during recording.
+ * Returns `false` if unavailable or permission is not granted.
+ */
+export async function startNativeShortcutCapture(): Promise<boolean> {
+  if (typeof APasteEngine.startShortcutCapture !== "function") {
+    return false;
+  }
+  try {
+    return await APasteEngine.startShortcutCapture();
+  } catch {
+    return false;
+  }
+}
+
+/** Stops any active native OS shortcut capture hook cleanly. */
+export async function stopNativeShortcutCapture(): Promise<void> {
+  if (typeof APasteEngine.stopShortcutCapture !== "function") {
+    return;
+  }
+  try {
+    await APasteEngine.stopShortcutCapture();
+  } catch {
+    // Ignore shutdown errors when engine is unavailable or already stopped.
+  }
+}
+
+/** Drains queued hardware key events captured by the active native shortcut hook. */
+export async function drainNativeShortcutCaptureEvents(): Promise<
+  CapturedNativeKeyEvent[]
+> {
+  if (typeof APasteEngine.drainShortcutCaptureEvents !== "function") {
+    return [];
+  }
+  try {
+    const raw = await APasteEngine.drainShortcutCaptureEvents();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter(isCapturedNativeKeyEvent);
+  } catch {
+    return [];
+  }
 }

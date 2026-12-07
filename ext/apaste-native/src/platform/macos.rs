@@ -4,7 +4,8 @@ use std::{
     ffi::c_void,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -25,7 +26,9 @@ use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString, NSURL}
 use crate::{
     model::{PasteResult, PermissionStatus},
     platform::{
-        ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, PlatformError, WatcherHandle,
+        CapturedKeyEvent, CapturedKeyModifiers, ClipboardSnapshot, ClipboardWritePayload,
+        PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
+        keycodes::{code_to_fallback_key, macos_keycode_to_code},
     },
 };
 
@@ -40,6 +43,197 @@ const KVK_ANSI_V: u16 = 0x09;
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+}
+
+type CGEventTapCallBack = unsafe extern "C" fn(
+    proxy: *mut c_void,
+    event_type: u32,
+    event: *mut c_void,
+    user_info: *mut c_void,
+) -> *mut c_void;
+
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
+const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+
+const K_CG_EVENT_KEY_DOWN: u32 = 10;
+const K_CG_EVENT_KEY_UP: u32 = 11;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
+const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
+    fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    fn CGEventGetFlags(event: *mut c_void) -> u64;
+    fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFRunLoopCommonModes: *const c_void;
+    fn CFMachPortCreateRunLoopSource(
+        allocator: *const c_void,
+        port: *mut c_void,
+        order: isize,
+    ) -> *mut c_void;
+    fn CFMachPortInvalidate(port: *mut c_void);
+    fn CFRunLoopGetCurrent() -> *mut c_void;
+    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRun();
+    fn CFRunLoopStop(rl: *mut c_void);
+    fn CFRelease(cf: *mut c_void);
+}
+
+struct MacTapContext {
+    stop_flag: Arc<AtomicBool>,
+    tap_port: Arc<AtomicUsize>,
+    own_pid: i32,
+    on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
+}
+
+struct MacShortcutCapture {
+    stop_flag: Arc<AtomicBool>,
+    tap_port: Arc<AtomicUsize>,
+    run_loop: Arc<AtomicUsize>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ShortcutCaptureHandle for MacShortcutCapture {
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let port = self.tap_port.load(Ordering::SeqCst);
+        if port != 0 {
+            unsafe { CGEventTapEnable(port as *mut c_void, false) };
+        }
+        let rl = self.run_loop.load(Ordering::SeqCst);
+        if rl != 0 {
+            unsafe { CFRunLoopStop(rl as *mut c_void) };
+        }
+    }
+}
+
+impl Drop for MacShortcutCapture {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+unsafe extern "C" fn mac_event_tap_callback(
+    _proxy: *mut c_void,
+    event_type: u32,
+    event: *mut c_void,
+    user_info: *mut c_void,
+) -> *mut c_void {
+    if user_info.is_null() || event.is_null() {
+        return event;
+    }
+
+    let ctx = unsafe { &*(user_info as *const MacTapContext) };
+
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        if !ctx.stop_flag.load(Ordering::SeqCst) {
+            let port = ctx.tap_port.load(Ordering::SeqCst);
+            if port != 0 {
+                unsafe { CGEventTapEnable(port as *mut c_void, true) };
+            }
+        }
+        return event;
+    }
+
+    if ctx.stop_flag.load(Ordering::SeqCst) {
+        return event;
+    }
+
+    let is_frontmost = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .is_some_and(|app| app.processIdentifier() == ctx.own_pid);
+    if !is_frontmost {
+        return event;
+    }
+
+    let raw_keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+    let Ok(keycode) = u16::try_from(raw_keycode) else {
+        return event;
+    };
+    let Some(code) = macos_keycode_to_code(keycode) else {
+        return event;
+    };
+
+    let flags = unsafe { CGEventGetFlags(event) };
+    let modifiers = CapturedKeyModifiers {
+        control: (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0,
+        alt: (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0,
+        shift: (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0,
+        platform: (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0,
+        alt_graph: false,
+    };
+
+    match event_type {
+        K_CG_EVENT_FLAGS_CHANGED => {
+            let pressed = match code {
+                "ControlLeft" | "ControlRight" => modifiers.control,
+                "AltLeft" | "AltRight" => modifiers.alt,
+                "ShiftLeft" | "ShiftRight" => modifiers.shift,
+                "MetaLeft" | "MetaRight" => modifiers.platform,
+                _ => return event,
+            };
+            (ctx.on_event)(CapturedKeyEvent {
+                kind: if pressed {
+                    "keyDown".to_owned()
+                } else {
+                    "keyUp".to_owned()
+                },
+                code: code.to_owned(),
+                key: code_to_fallback_key(code).to_owned(),
+                repeat: false,
+                modifiers,
+            });
+            // Always pass through modifier flag changes so macOS never leaves stuck modifiers.
+            event
+        }
+        K_CG_EVENT_KEY_DOWN | K_CG_EVENT_KEY_UP => {
+            let repeat =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT) } != 0;
+            (ctx.on_event)(CapturedKeyEvent {
+                kind: if event_type == K_CG_EVENT_KEY_DOWN {
+                    "keyDown".to_owned()
+                } else {
+                    "keyUp".to_owned()
+                },
+                code: code.to_owned(),
+                key: code_to_fallback_key(code).to_owned(),
+                repeat,
+                modifiers,
+            });
+            // Swallow non-modifier key events while recording so external global shortcuts
+            // and macOS menu shortcuts cannot steal focus or fire.
+            std::ptr::null_mut()
+        }
+        _ => event,
+    }
 }
 
 /// macOS platform backend powered by AppKit `NSPasteboard` and CoreGraphics `CGEvent`.
@@ -294,6 +488,111 @@ impl PlatformBackend for MacOsBackend {
             stop_flag,
             handle: Some(handle),
         }))
+    }
+
+    fn start_shortcut_capture(
+        &self,
+        on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
+    ) -> Result<Option<Box<dyn ShortcutCaptureHandle>>, PlatformError> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Ok(None);
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tap_port = Arc::new(AtomicUsize::new(0));
+        let run_loop = Arc::new(AtomicUsize::new(0));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+
+        let stop_clone = Arc::clone(&stop_flag);
+        let tap_port_clone = Arc::clone(&tap_port);
+        let run_loop_clone = Arc::clone(&run_loop);
+        let own_pid = std::process::id() as i32;
+
+        let handle = thread::Builder::new()
+            .name("apaste-macos-shortcut-capture".to_owned())
+            .spawn(move || {
+                let ctx = Box::new(MacTapContext {
+                    stop_flag: Arc::clone(&stop_clone),
+                    tap_port: Arc::clone(&tap_port_clone),
+                    own_pid,
+                    on_event,
+                });
+                let ctx_ptr = Box::into_raw(ctx);
+
+                let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
+                    | (1u64 << K_CG_EVENT_KEY_UP)
+                    | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
+
+                let port = unsafe {
+                    CGEventTapCreate(
+                        K_CG_SESSION_EVENT_TAP,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        K_CG_EVENT_TAP_OPTION_DEFAULT,
+                        mask,
+                        mac_event_tap_callback,
+                        ctx_ptr.cast::<c_void>(),
+                    )
+                };
+
+                if port.is_null() {
+                    let _ = ready_tx.send(false);
+                    unsafe {
+                        drop(Box::from_raw(ctx_ptr));
+                    }
+                    return;
+                }
+
+                let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
+                if source.is_null() {
+                    unsafe {
+                        CFMachPortInvalidate(port);
+                        CFRelease(port);
+                        drop(Box::from_raw(ctx_ptr));
+                    }
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+
+                let rl = unsafe { CFRunLoopGetCurrent() };
+                tap_port_clone.store(port as usize, Ordering::SeqCst);
+                run_loop_clone.store(rl as usize, Ordering::SeqCst);
+
+                unsafe {
+                    CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                    CGEventTapEnable(port, true);
+                }
+
+                let _ = ready_tx.send(true);
+                unsafe { CFRunLoopRun() };
+
+                run_loop_clone.store(0, Ordering::SeqCst);
+                tap_port_clone.store(0, Ordering::SeqCst);
+
+                unsafe {
+                    CGEventTapEnable(port, false);
+                    CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+                    CFMachPortInvalidate(port);
+                    CFRelease(source);
+                    CFRelease(port);
+                    drop(Box::from_raw(ctx_ptr));
+                }
+            })
+            .map_err(|e| {
+                PlatformError::Clipboard(format!("failed to spawn macOS shortcut capture: {e}"))
+            })?;
+
+        match ready_rx.recv() {
+            Ok(true) => Ok(Some(Box::new(MacShortcutCapture {
+                stop_flag,
+                tap_port,
+                run_loop,
+                handle: Some(handle),
+            }))),
+            Ok(false) | Err(_) => {
+                let _ = handle.join();
+                Ok(None)
+            }
+        }
     }
 }
 

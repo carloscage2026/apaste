@@ -1,5 +1,6 @@
 export type {
   AppSettings,
+  CapturedNativeKeyEvent,
   ClipItem,
   ClipMetadata,
   ClipType,
@@ -99,6 +100,7 @@ export {
   addIgnoredApp,
   appSettings,
   applyPermissionStatusForTest,
+  drainNativeShortcutCaptureEvents,
   ignoredApps,
   isRecordingShortcut,
   permissionStatus,
@@ -111,6 +113,8 @@ export {
   setShortcutRegistrationStatus,
   setUpdateState,
   shortcutRegistrationStatus,
+  startNativeShortcutCapture,
+  stopNativeShortcutCapture,
   updateSettings,
   updateState,
 } from "./settings";

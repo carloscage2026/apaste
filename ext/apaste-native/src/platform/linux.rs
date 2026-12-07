@@ -20,7 +20,8 @@ use crate::{
     classifier::sha256_hex,
     model::{PasteResult, PermissionStatus},
     platform::{
-        ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, PlatformError, WatcherHandle,
+        CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, PlatformError,
+        ShortcutCaptureHandle, WatcherHandle,
     },
 };
 
@@ -227,6 +228,13 @@ impl PlatformBackend for LinuxBackend {
             stop_flag,
             handle: Some(handle),
         }))
+    }
+
+    fn start_shortcut_capture(
+        &self,
+        _on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
+    ) -> Result<Option<Box<dyn ShortcutCaptureHandle>>, PlatformError> {
+        Ok(None)
     }
 }
 

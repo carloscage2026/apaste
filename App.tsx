@@ -259,9 +259,10 @@ export function App() {
     });
 
     const unsubQuit = Application.on("quit", () =>
-      APasteEngine.stopWatcher()
-        .then(() => undefined)
-        .catch(() => undefined),
+      Promise.all([
+        APasteEngine.stopShortcutCapture().catch(() => undefined),
+        APasteEngine.stopWatcher().catch(() => undefined),
+      ]).then(() => undefined),
     );
 
     cleanup(() => {

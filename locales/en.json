@@ -96,7 +96,8 @@
       "reserved": "This shortcut is reserved by the system",
       "conflict": "This shortcut is already used by another action",
       "unsupported": "This key cannot be used as a global shortcut",
-      "occupied": "Shortcut could not be registered — it may be in use by another app"
+      "occupied": "Shortcut could not be registered — it may be in use by another app",
+      "interrupted": "Previous shortcut may have been intercepted by the system or another app — press another key combination"
     },
     "sync": {
       "title": "S3 Cloud Sync",
