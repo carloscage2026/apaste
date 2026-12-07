@@ -1,0 +1,131 @@
+{
+  "app": {
+    "name": "aPaste",
+    "tagline": "Fast, local-first clipboard history",
+    "statusReady": "Engine ready (%{status})"
+  },
+  "common": {
+    "searchPlaceholder": "Search clipboard history...",
+    "empty": "No clipboard items yet",
+    "copy": "Copy",
+    "paste": "Paste",
+    "delete": "Delete",
+    "settings": "Settings",
+    "quit": "Quit aPaste"
+  },
+  "tray": {
+    "tooltip": "aPaste — Clipboard Manager",
+    "showWindow": "Show aPaste",
+    "pauseMonitoring": "Pause Monitoring",
+    "resumeMonitoring": "Resume Monitoring"
+  },
+  "drawer": {
+    "searchPlaceholder": "Search clips, apps, URLs...",
+    "allTypes": "All Types",
+    "emptyTitle": "Your clipboard history is empty",
+    "emptyDescription": "Copy text, links, images, files, or colors to see them here.",
+    "noResultsTitle": "No matching clips",
+    "noResultsDescription": "Try a different keyword, type filter, or pinboard.",
+    "historyTab": "Clipboard History",
+    "addPinboard": "New Pinboard",
+    "newPinboardTitle": "Create Pinboard",
+    "newPinboardPlaceholder": "Pinboard name...",
+    "pasteStackToggle": "Paste Stack",
+    "openSettings": "Settings"
+  },
+  "types": {
+    "all": "All",
+    "text": "Text",
+    "link": "Link",
+    "image": "Image",
+    "file": "File",
+    "color": "Color",
+    "code": "Code",
+    "rich_text": "Rich Text"
+  },
+  "card": {
+    "paste": "Paste",
+    "pastePlain": "Paste as Plain Text",
+    "copy": "Copy",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "addToStack": "Add to Paste Stack",
+    "addToPinboard": "Add to Pinboard",
+    "removeFromPinboard": "Remove from Pinboard",
+    "preview": "Quick Preview",
+    "rename": "Rename",
+    "delete": "Delete",
+    "chars": "%{count} chars",
+    "lines": "%{count} lines",
+    "files": "%{count} files"
+  },
+  "stack": {
+    "title": "Paste Stack",
+    "active": "Recording",
+    "inactive": "Paused",
+    "empty": "Paste Stack is empty",
+    "pasteNext": "Paste Next",
+    "clear": "Clear Stack",
+    "hint": "Copied items queue in FIFO order so you can paste them one by one."
+  },
+  "preview": {
+    "title": "Quick Preview",
+    "close": "Close",
+    "sourceApp": "Source App",
+    "createdAt": "Captured",
+    "size": "Size",
+    "copyPlain": "Copy Plain Text",
+    "pasteNow": "Paste Now"
+  },
+  "settings": {
+    "title": "Settings",
+    "tabs": {
+      "general": "General",
+      "privacy": "Privacy",
+      "pinboards": "Pinboards",
+      "updates": "Updates"
+    },
+    "hotkey": "Drawer Shortcut",
+    "stackHotkey": "Paste Stack Shortcut",
+    "directPaste": "Direct Paste",
+    "directPasteDesc": "Automatically paste into the active app when selecting a clip",
+    "plainTextDefault": "Plain Text by Default",
+    "launchAtLogin": "Launch at Login",
+    "theme": "Appearance",
+    "themeSystem": "System",
+    "themeLight": "Light",
+    "themeDark": "Dark",
+    "retentionDays": "Keep History (Days)",
+    "maxItems": "Maximum Clips",
+    "clearHistory": "Clear History",
+    "clearHistoryConfirm": "Remove all unpinned clipboard history? Pinned items and pinboards will be preserved.",
+    "ignoredApps": "Ignored Applications",
+    "addAppId": "Bundle ID or Executable",
+    "addAppName": "Display Name",
+    "addApp": "Add App",
+    "accessibilityStatus": "Accessibility Permission",
+    "accessibilityGranted": "Granted",
+    "accessibilityMissing": "Not Granted",
+    "accessibilityRequest": "Request Permission",
+    "updateChannel": "Update Channel",
+    "channelStable": "Stable",
+    "channelBeta": "Beta",
+    "checkUpdates": "Check for Updates",
+    "checkingUpdates": "Checking for updates...",
+    "upToDate": "You're up to date",
+    "updateAvailable": "Update available",
+    "downloadUpdate": "Download Update",
+    "downloading": "Downloading update...",
+    "installAndRestart": "Install & Restart",
+    "installOnQuit": "Install on Quit"
+  },
+  "status": {
+    "pasted": "Pasted",
+    "copiedOnly": "Copied to clipboard — paste manually",
+    "copied": "Copied to clipboard",
+    "accessibilityFallback": "Copied to clipboard — grant Accessibility permission for direct paste",
+    "stackPasted": "Pasted next item from stack",
+    "stackEmpty": "Paste Stack is empty",
+    "historyCleared": "Cleared %{count} clips"
+  }
+}

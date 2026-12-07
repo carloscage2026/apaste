@@ -1,0 +1,19 @@
+{
+  "name": "aPaste",
+  "id": "dev.apaste.app",
+  "version": "0.1.0",
+  "build": 1,
+  "singleInstance": true,
+  "application": {
+    "quitMode": "explicit"
+  },
+  "theme": "./theme.json",
+  "updater": {
+    "github": "apaste-app/apaste"
+  },
+  "dependencies": {
+    "apaste-native": {
+      "path": "ext/apaste-native"
+    }
+  }
+}

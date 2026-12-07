@@ -1,0 +1,341 @@
+import { describe, expect, open, test } from "nsh/test";
+
+describe("src/store reactive state management", () => {
+  test("verifies read-only accessors, initEngine, FTS5 search, type filters, pinboards, Paste Stack, and settings", async () => {
+    const app = await open("./store.harness.tsx", {
+      platform: "macos",
+      width: 1200,
+      height: 1000,
+      locale: "en-US",
+    });
+
+    // 1. Verify no writable Signal objects are leaked and initialize engine in a temp dir
+    expect(app.texts()).toContain("Ready: false | ReadOnly: true");
+    await app.press("id:btn-init");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Ready: true | ReadOnly: true")),
+    );
+    const dataDirLine = app.texts().find((line) => line.startsWith("DataDir: "));
+    expect(dataDirLine).toContain("apaste-store-test-");
+
+    // 2. Ingest test clips (including a concealed clip that privacy filter must skip)
+    await app.press("id:btn-ingest");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 4/4")),
+    );
+
+    // 3. Selection clamping & preview/drawer toggles
+    await app.press("id:btn-select-next");
+    expect(app.texts().some((line) => line.includes("SelectedIdx: 1"))).toBe(true);
+    await app.press("id:btn-select-oob");
+    expect(app.texts().some((line) => line.includes("SelectedIdx: 3"))).toBe(true);
+    await app.press("id:btn-select-prev");
+    expect(app.texts().some((line) => line.includes("SelectedIdx: 2"))).toBe(true);
+
+    await app.press("id:btn-drawer-open");
+    await app.press("id:btn-preview-open");
+    expect(app.texts().some((line) => line.includes("Drawer: true | Preview: true:"))).toBe(
+      true,
+    );
+    await app.press("id:btn-drawer-close");
+    expect(app.texts().some((line) => line.includes("Drawer: false | Preview: false:none"))).toBe(
+      true,
+    );
+
+    // 4. FTS5 search (English + Chinese trigram) and selection reset
+    await app.type("id:search-input", "architecture");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 1/1") && line.includes("SelectedIdx: 0")),
+    );
+    expect(
+      app.texts().some((line) => line.includes("SelectedTitle: Clipboard architecture in Rust and NSH")),
+    ).toBe(true);
+
+    await app.clear("id:search-input");
+    await app.type("id:search-input", "剪贴板");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 1/1") && line.includes("跨平台剪贴板管理器")),
+    );
+
+    await app.clear("id:search-input");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 4/4")),
+    );
+
+    // 5. Type filtering
+    await app.press("id:btn-type-link");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 1/1") && line.includes("https://nsh.dev/docs/getting-started")),
+    );
+    await app.press("id:btn-type-color");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 1/1") && line.includes("#2563EB")),
+    );
+    await app.press("id:btn-type-all");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 4/4")),
+    );
+
+    // 6. Pinboards: createPinboard, assignToPinboard, setActivePinboard, updatePinboard
+    await app.press("id:btn-board-create");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line === "Pinboards: Design:1"),
+    );
+    await app.press("id:btn-board-filter");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 1/1") && line.includes("#2563EB")),
+    );
+    await app.press("id:btn-board-rename");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line === "Pinboards: Brand Tokens:1"),
+    );
+    await app.press("id:btn-board-all");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 4/4")),
+    );
+
+    // 7. Paste Stack: togglePasteStack, pushToPasteStack, removeFromPasteStack, clearPasteStack
+    await app.press("id:btn-stack-run");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("StackEnabled: true | StackCount: 2")),
+    );
+    await app.press("id:btn-stack-remove");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("StackEnabled: true | StackCount: 1")),
+    );
+    await app.press("id:btn-stack-clear");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("StackEnabled: true | StackCount: 0")),
+    );
+    await app.press("id:btn-stack-toggle");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("StackEnabled: false | StackCount: 0")),
+    );
+
+    // 8. Settings & Ignored Apps (plus privacy filtering on newly added ignored app)
+    await app.press("id:btn-settings-update");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Theme: dark | Days: 14 | Max: 250 | Plain: true | IgnoredHasVault: true"),
+      ),
+    );
+    // Secret clip from com.example.secrets must have been ignored
+    expect(app.texts().some((line) => line.startsWith("Clips: 4/4"))).toBe(true);
+
+    await app.press("id:btn-ignored-remove");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("IgnoredHasVault: false")),
+    );
+
+    // 9. Rename, Pin, Clear unpinned history, External sync, Image media caching, Delete
+    await app.press("id:btn-rename-pin");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) => line.startsWith("FirstClip: Renamed Brand Blue|pinned=true|boards=1"),
+      ),
+    );
+
+    await app.press("id:btn-clear-keep-pinned");
+    await app.waitUntil(() => {
+      const texts = app.texts();
+      return (
+        texts.some((line) => line.startsWith("Clips: 1/1")) &&
+        texts.some((line) => line.includes("StatusMsg: Cleared 3 clips"))
+      );
+    });
+
+    await app.press("id:btn-sync-ext");
+    await app.waitUntil(() => {
+      const texts = app.texts();
+      return (
+        texts.some((line) => line.startsWith("Clips: 2/2")) &&
+        texts.some((line) => line.includes("SyncChanged: true"))
+      );
+    });
+
+    await app.press("id:btn-ingest-img");
+    await app.waitUntil(() => {
+      const texts = app.texts();
+      return (
+        texts.some((line) => line.startsWith("Clips: 3/3")) &&
+        texts.some((line) => line.includes("MediaReady: true"))
+      );
+    });
+
+    await app.press("id:btn-delete-first");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 2/2")),
+    );
+
+    await app.press("id:btn-board-delete");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line === "Pinboards: "),
+    );
+
+    await app.press("id:btn-update-state");
+    expect(app.texts().some((line) => line.includes("UpdateStatus: available"))).toBe(true);
+  });
+
+  test("handles pasteClip, pasteSelected, pasteByQuickIndex, copyClip, pasteNextFromStack, and malformed JSON safely", async () => {
+    const sampleClip = {
+      id: "clip-1",
+      content_hash: "hash-1",
+      item_type: "text",
+      title: "Mock Clip",
+      plain_text: "Mock Clip Body",
+      rich_content: null,
+      blob_path: null,
+      thumb_path: null,
+      metadata: {
+        width: null,
+        height: null,
+        byte_size: 14,
+        file_paths: null,
+        color_hex: null,
+        domain: null,
+        language: null,
+        char_count: 14,
+        line_count: 1,
+      },
+      source_app_id: "com.example.App",
+      source_app_name: "Example",
+      source_app_icon: null,
+      source_accent: "#3B82F6",
+      is_pinned: false,
+      use_count: 1,
+      created_at: 1000,
+      updated_at: 1000,
+      last_used_at: null,
+      deleted_at: null,
+      pinboard_ids: [],
+    };
+
+    let failQuery = false;
+
+    const app = await open("./store.harness.tsx", {
+      platform: "macos",
+      width: 800,
+      height: 600,
+      locale: "en-US",
+      modules: {
+        "apaste-native": {
+          "APasteEngine.getRevision": () => 1,
+          "APasteEngine.init": async () =>
+            JSON.stringify({
+              data_dir: "/tmp/apaste-mock",
+              revision: 1,
+              platform: "macos",
+              accessibility_granted: false,
+              direct_paste_supported: false,
+            }),
+          "APasteEngine.queryItems": async () => {
+            if (failQuery) {
+              return "{malformed-json";
+            }
+            return JSON.stringify({
+              items: [sampleClip],
+              total: 1,
+              revision: 1,
+            });
+          },
+          "APasteEngine.listPinboards": async () => "[]",
+          "APasteEngine.getPasteStackState": async () =>
+            JSON.stringify({ enabled: true, items: [sampleClip] }),
+          "APasteEngine.getSettings": async () =>
+            JSON.stringify({
+              hotkey: "Cmd+Shift+V",
+              stack_hotkey: "Cmd+Shift+S",
+              direct_paste: true,
+              plain_text_default: false,
+              retention_days: 30,
+              max_items: 500,
+              theme: "system",
+              launch_at_login: false,
+              update_channel: "stable",
+              sound_effects: true,
+            }),
+          "APasteEngine.listIgnoredApps": async () => "[]",
+          "APasteEngine.getPermissionStatus": async () =>
+            JSON.stringify({
+              platform: "macos",
+              accessibility_granted: false,
+              direct_paste_supported: false,
+            }),
+          "APasteEngine.copyItem": async () => JSON.stringify(sampleClip),
+          "APasteEngine.pasteItem": async () =>
+            JSON.stringify({
+              status: "copied_only",
+              message: "Accessibility permission required",
+              needs_accessibility: true,
+            }),
+          "APasteEngine.pasteNextFromStack": async () =>
+            JSON.stringify({
+              paste_result: {
+                status: "pasted",
+                message: null,
+                needs_accessibility: false,
+              },
+              pasted_item: sampleClip,
+              stack_state: { enabled: true, items: [] },
+            }),
+        },
+      },
+    });
+
+    await app.press("id:btn-init");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Clips: 1/1")),
+    );
+
+    // copyClip sets copied status
+    await app.press("id:btn-copy-first");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("StatusMsg: Copied to clipboard")),
+    );
+
+    // pasteClip closes drawer and sets accessibility fallback status
+    await app.press("id:btn-paste-first");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("PasteStatus: copied_only") &&
+          line.includes("StatusMsg: Copied to clipboard — grant Accessibility permission for direct paste"),
+      ),
+    );
+    expect(app.texts().some((line) => line.includes("Drawer: false"))).toBe(true);
+
+    // pasteSelected and pasteByQuickIndex delegate cleanly
+    await app.press("id:btn-paste-selected");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Drawer: false")),
+    );
+    await app.press("id:btn-paste-quick0");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("PasteStatus: copied_only")),
+    );
+
+    // pasteNextFromStack pops item, closes drawer, and sets stackPasted status
+    await app.press("id:btn-paste-stack-next");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("PasteStatus: pasted") &&
+          line.includes("StackPasted: clip-1") &&
+          line.includes("StatusMsg: Pasted next item from stack"),
+      ),
+    );
+    expect(app.texts().some((line) => line.startsWith("StackEnabled: true | StackCount: 0"))).toBe(
+      true,
+    );
+
+    // Malformed JSON never crashes and sets readable errorMessage
+    failQuery = true;
+    await app.press("id:btn-refresh-clips");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("ErrorMsg: refreshClips: invalid JSON")),
+    );
+    await app.press("id:btn-clear-error");
+    expect(app.texts().some((line) => line.includes("ErrorMsg: none"))).toBe(true);
+  });
+});

@@ -1,0 +1,1423 @@
+//! Native Rust core engine for aPaste.
+
+mod classifier;
+mod db;
+mod media;
+mod model;
+mod platform;
+mod stack;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+};
+
+use directories::{BaseDirs, ProjectDirs};
+use nsh_core::prelude::*;
+use serde::Serialize;
+
+use crate::{
+    classifier::{
+        classify_files, classify_text_and_html, decode_base64, derive_app_accent, encode_base64,
+        sha256_hex,
+    },
+    db::{Database, now_ms},
+    media::MediaStore,
+    model::{
+        AppSettings, ClipItem, ClipMetadata, ClipType, IngestClipInput, NewClipRecord, PasteResult,
+        PasteStackState, QueryParams, QueryResult,
+    },
+    platform::{
+        ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, WatcherHandle, create_backend,
+        should_skip_snapshot,
+    },
+    stack::PasteStack,
+};
+
+const APP_DATA_ID: &str = "dev.apaste.app";
+
+static GLOBAL_ENGINE: OnceLock<RwLock<Option<Arc<EngineState>>>> = OnceLock::new();
+static GLOBAL_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Exports native modules and components to TSX under `"apaste-native"`.
+#[native_module("apaste-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<APasteEngine>();
+}
+
+#[derive(Debug, Serialize)]
+struct InitInfo {
+    data_dir: String,
+    revision: u64,
+    platform: String,
+    accessibility_granted: bool,
+    direct_paste_supported: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct StackPasteOutcome {
+    paste_result: PasteResult,
+    pasted_item: Option<ClipItem>,
+    stack_state: PasteStackState,
+}
+
+struct WatcherRuntime {
+    platform_watcher: Box<dyn WatcherHandle>,
+    worker_stop: Arc<AtomicBool>,
+    worker_tx: mpsc::SyncSender<()>,
+    worker_thread: Option<JoinHandle<()>>,
+}
+
+impl WatcherRuntime {
+    fn shutdown(mut self) {
+        self.worker_stop.store(true, Ordering::SeqCst);
+        self.platform_watcher.stop();
+        let _ = self.worker_tx.try_send(());
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Shared native engine state holding SQLite DB, media store, Paste Stack, and platform backend.
+pub struct EngineState {
+    data_dir: PathBuf,
+    db: Database,
+    media: MediaStore,
+    stack: Mutex<PasteStack>,
+    backend: Box<dyn PlatformBackend>,
+    revision: Arc<AtomicU64>,
+    watcher: Mutex<Option<WatcherRuntime>>,
+}
+
+impl EngineState {
+    fn open(data_dir: PathBuf, revision: Arc<AtomicU64>) -> Result<Arc<Self>, String> {
+        let db_path = data_dir.join("apaste.sqlite3");
+        let db = Database::open(&db_path).map_err(|e| e.to_string())?;
+        let media = MediaStore::open(&data_dir).map_err(|e| e.to_string())?;
+        let backend = create_backend();
+
+        let state = Arc::new(Self {
+            data_dir,
+            db,
+            media,
+            stack: Mutex::new(PasteStack::new()),
+            backend,
+            revision,
+            watcher: Mutex::new(None),
+        });
+
+        let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+        if let Ok(removed) = state
+            .db
+            .enforce_retention(settings.max_items, settings.retention_days)
+            && removed > 0
+            && let Ok(refs) = state.db.referenced_media_paths()
+        {
+            let _ = state.media.cleanup_orphans(&refs);
+        }
+
+        Ok(state)
+    }
+
+    fn bump_revision(&self) -> u64 {
+        let next = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        GLOBAL_REVISION.store(next, Ordering::SeqCst);
+        next
+    }
+
+    fn current_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn stop_watcher_inner(&self) -> Result<bool, String> {
+        let mut guard = self
+            .watcher
+            .lock()
+            .map_err(|_| "watcher lock poisoned".to_owned())?;
+        if let Some(runtime) = guard.take() {
+            runtime.shutdown();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn start_watcher_inner(self: &Arc<Self>) -> Result<bool, String> {
+        let mut guard = self
+            .watcher
+            .lock()
+            .map_err(|_| "watcher lock poisoned".to_owned())?;
+        if guard.is_some() {
+            return Ok(true);
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&worker_stop);
+        let state_weak = Arc::downgrade(self);
+
+        let worker_thread = thread::Builder::new()
+            .name("apaste-capture-worker".to_owned())
+            .spawn(move || {
+                while !stop_clone.load(Ordering::SeqCst) {
+                    if rx.recv().is_err() {
+                        break;
+                    }
+                    if stop_clone.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Some(state) = state_weak.upgrade()
+                        && let Err(err) = state.capture_from_os()
+                    {
+                        log::debug!("clipboard capture skipped/error: {err}");
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn capture worker: {e}"))?;
+
+        let tx_signal = tx.clone();
+        let platform_watcher = self
+            .backend
+            .start_watcher(Arc::new(move || {
+                let _ = tx_signal.try_send(());
+            }))
+            .map_err(|e| {
+                worker_stop.store(true, Ordering::SeqCst);
+                let _ = tx.try_send(());
+                e.to_string()
+            })?;
+
+        *guard = Some(WatcherRuntime {
+            platform_watcher,
+            worker_stop,
+            worker_tx: tx,
+            worker_thread: Some(worker_thread),
+        });
+
+        Ok(true)
+    }
+
+    fn capture_from_os(&self) -> Result<Option<ClipItem>, String> {
+        let snapshot = self.backend.read_clipboard().map_err(|e| e.to_string())?;
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        let captured = self.ingest_snapshot(snapshot, None, false)?;
+        if captured.is_some() {
+            let settings = self.db.get_settings().map_err(|e| e.to_string())?;
+            if let Ok(removed) = self
+                .db
+                .enforce_retention(settings.max_items, settings.retention_days)
+                && removed > 0
+                && let Ok(refs) = self.db.referenced_media_paths()
+            {
+                let _ = self.media.cleanup_orphans(&refs);
+            }
+        }
+        Ok(captured)
+    }
+
+    fn ingest_snapshot(
+        &self,
+        snapshot: ClipboardSnapshot,
+        timestamp_override: Option<i64>,
+        is_pinned: bool,
+    ) -> Result<Option<ClipItem>, String> {
+        let ignored = self.db.list_ignored_apps().map_err(|e| e.to_string())?;
+        if should_skip_snapshot(&snapshot, &ignored) {
+            return Ok(None);
+        }
+
+        let source_app_id = snapshot
+            .source_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let source_app_name = snapshot
+            .source_app_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let source_accent = source_app_id.as_deref().map(derive_app_accent);
+
+        let source_app_icon = match (
+            snapshot.source_app_icon_path,
+            snapshot.source_app_icon_png,
+            source_app_id.as_deref(),
+        ) {
+            (Some(path), _, _) if !path.trim().is_empty() => Some(path),
+            (None, Some(icon_bytes), Some(app_id)) => {
+                self.media.save_app_icon(app_id, &icon_bytes).ok()
+            }
+            _ => None,
+        };
+
+        let timestamp_ms = timestamp_override.unwrap_or_else(now_ms);
+
+        let record = if !snapshot.file_paths.is_empty() {
+            let classified = classify_files(&snapshot.file_paths);
+            NewClipRecord {
+                content_hash: classified.content_hash,
+                item_type: classified.item_type,
+                title: classified.title,
+                plain_text: classified.plain_text,
+                rich_content: classified.rich_content,
+                blob_path: None,
+                thumb_path: None,
+                metadata: classified.metadata,
+                source_app_id,
+                source_app_name,
+                source_app_icon,
+                source_accent,
+                is_pinned,
+                timestamp_ms,
+            }
+        } else if let Some(image_bytes) = snapshot.image_png {
+            let content_hash = sha256_hex(&image_bytes);
+            let (blob_rel, thumb_rel, width, height, byte_size) = self
+                .media
+                .save_image_and_thumb(&image_bytes, &content_hash)
+                .map_err(|e| e.to_string())?;
+            NewClipRecord {
+                content_hash,
+                item_type: ClipType::Image,
+                title: format!("Image ({width}x{height})"),
+                plain_text: None,
+                rich_content: None,
+                blob_path: Some(blob_rel),
+                thumb_path: Some(thumb_rel),
+                metadata: ClipMetadata {
+                    width: Some(width),
+                    height: Some(height),
+                    byte_size: Some(byte_size),
+                    ..ClipMetadata::default()
+                },
+                source_app_id,
+                source_app_name,
+                source_app_icon,
+                source_accent,
+                is_pinned,
+                timestamp_ms,
+            }
+        } else if snapshot.text.as_deref().is_some_and(|t| !t.is_empty())
+            || snapshot
+                .html
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty())
+        {
+            let classified =
+                classify_text_and_html(snapshot.text.as_deref(), snapshot.html.as_deref());
+            NewClipRecord {
+                content_hash: classified.content_hash,
+                item_type: classified.item_type,
+                title: classified.title,
+                plain_text: classified.plain_text,
+                rich_content: classified.rich_content,
+                blob_path: None,
+                thumb_path: None,
+                metadata: classified.metadata,
+                source_app_id,
+                source_app_name,
+                source_app_icon,
+                source_accent,
+                is_pinned,
+                timestamp_ms,
+            }
+        } else {
+            return Ok(None);
+        };
+
+        let item = self.db.upsert_clip(record).map_err(|e| e.to_string())?;
+        if let Ok(mut stack) = self.stack.lock()
+            && stack.is_enabled()
+        {
+            stack.push(item.id.clone());
+        }
+        self.bump_revision();
+        Ok(Some(item))
+    }
+
+    fn ingest_input(&self, input: IngestClipInput) -> Result<Option<ClipItem>, String> {
+        let image_png = if let Some(b64) = input.image_base64 {
+            Some(decode_base64(&b64)?)
+        } else {
+            input.image_bytes
+        };
+
+        let file_paths = input.file_paths.unwrap_or_default();
+        let has_payload = !file_paths.is_empty()
+            || image_png.is_some()
+            || input.text.as_deref().is_some_and(|t| !t.is_empty())
+            || input.html.as_deref().is_some_and(|h| !h.trim().is_empty());
+
+        if !has_payload && !input.is_concealed {
+            return Err("ingest_clip requires text, html, image, or file_paths".to_owned());
+        }
+
+        let explicit_accent = input.source_accent;
+        let snapshot = ClipboardSnapshot {
+            text: input.text,
+            html: input.html,
+            image_png,
+            file_paths,
+            source_app_id: input.source_app_id,
+            source_app_name: input.source_app_name,
+            source_app_icon_path: input.source_app_icon,
+            source_app_icon_png: None,
+            is_concealed: input.is_concealed,
+        };
+
+        let mut item = self.ingest_snapshot(snapshot, input.created_at, input.is_pinned)?;
+        if let (Some(accent), Some(clip)) = (explicit_accent, item.as_mut())
+            && !accent.trim().is_empty()
+        {
+            clip.source_accent = Some(accent);
+        }
+        Ok(item)
+    }
+
+    fn paste_stack_state_inner(&self) -> Result<PasteStackState, String> {
+        let (enabled, ids) = {
+            let stack = self
+                .stack
+                .lock()
+                .map_err(|_| "paste stack lock poisoned".to_owned())?;
+            (stack.is_enabled(), stack.item_ids())
+        };
+        let items = self.db.get_items_by_ids(&ids).map_err(|e| e.to_string())?;
+        Ok(PasteStackState { enabled, items })
+    }
+
+    fn write_item_to_clipboard(
+        &self,
+        item: &ClipItem,
+        plain_text_only: bool,
+    ) -> Result<(), String> {
+        let payload = if plain_text_only {
+            let text = item
+                .plain_text
+                .clone()
+                .unwrap_or_else(|| item.title.clone());
+            ClipboardWritePayload::Text(text)
+        } else {
+            match item.item_type {
+                ClipType::Image => {
+                    let blob_rel = item
+                        .blob_path
+                        .as_deref()
+                        .ok_or_else(|| "image clip missing blob_path".to_owned())?;
+                    let raw = self
+                        .media
+                        .read_rel_bytes(blob_rel)
+                        .map_err(|e| e.to_string())?;
+                    let png = ensure_png_bytes(&raw)?;
+                    ClipboardWritePayload::ImagePng(png)
+                }
+                ClipType::File => {
+                    let paths = item.metadata.file_paths.clone().unwrap_or_else(|| {
+                        item.plain_text
+                            .as_deref()
+                            .map(|t| {
+                                t.lines()
+                                    .map(str::trim)
+                                    .filter(|l| !l.is_empty())
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    ClipboardWritePayload::Files(paths)
+                }
+                ClipType::RichText => {
+                    let plain = item
+                        .plain_text
+                        .clone()
+                        .unwrap_or_else(|| item.title.clone());
+                    if let Some(html) = &item.rich_content {
+                        ClipboardWritePayload::RichText {
+                            plain,
+                            html: html.clone(),
+                        }
+                    } else {
+                        ClipboardWritePayload::Text(plain)
+                    }
+                }
+                ClipType::Text | ClipType::Link | ClipType::Color | ClipType::Code => {
+                    let text = item
+                        .plain_text
+                        .clone()
+                        .unwrap_or_else(|| item.title.clone());
+                    ClipboardWritePayload::Text(text)
+                }
+            }
+        };
+
+        self.backend
+            .write_clipboard(&payload)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for EngineState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.watcher.lock()
+            && let Some(runtime) = guard.take()
+        {
+            runtime.shutdown();
+        }
+    }
+}
+
+fn ensure_png_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if matches!(image::guess_format(bytes), Ok(image::ImageFormat::Png)) {
+        return Ok(bytes.to_vec());
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| format!("invalid image blob: {e}"))?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|e| format!("failed to encode PNG: {e}"))?;
+    Ok(cursor.into_inner())
+}
+
+fn resolve_default_data_dir() -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("APASTE_DATA_DIR")
+        && !env_dir.is_empty()
+    {
+        return PathBuf::from(env_dir);
+    }
+    if let Some(base) = BaseDirs::new() {
+        return base.data_local_dir().join(APP_DATA_ID);
+    }
+    if let Some(proj) = ProjectDirs::from("dev", "apaste", "aPaste") {
+        return proj.data_local_dir().to_path_buf();
+    }
+    std::env::temp_dir().join(APP_DATA_ID)
+}
+
+fn engine_cell() -> &'static RwLock<Option<Arc<EngineState>>> {
+    GLOBAL_ENGINE.get_or_init(|| RwLock::new(None))
+}
+
+fn init_global_engine(data_dir: Option<String>) -> Result<Arc<EngineState>, String> {
+    let dir = data_dir
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map_or_else(resolve_default_data_dir, PathBuf::from);
+
+    let cell = engine_cell();
+    let old = {
+        let mut guard = cell
+            .write()
+            .map_err(|_| "engine write lock poisoned".to_owned())?;
+        guard.take()
+    };
+    if let Some(prev) = old {
+        let _ = prev.stop_watcher_inner();
+    }
+
+    let rev = Arc::new(AtomicU64::new(
+        GLOBAL_REVISION.load(Ordering::Acquire).max(1),
+    ));
+    let state = EngineState::open(dir, rev)?;
+    state.bump_revision();
+
+    let mut guard = cell
+        .write()
+        .map_err(|_| "engine write lock poisoned".to_owned())?;
+    *guard = Some(Arc::clone(&state));
+    Ok(state)
+}
+
+fn get_or_init_engine() -> Result<Arc<EngineState>, String> {
+    let cell = engine_cell();
+    {
+        let guard = cell
+            .read()
+            .map_err(|_| "engine read lock poisoned".to_owned())?;
+        if let Some(state) = guard.as_ref() {
+            return Ok(Arc::clone(state));
+        }
+    }
+    let mut guard = cell
+        .write()
+        .map_err(|_| "engine write lock poisoned".to_owned())?;
+    if let Some(state) = guard.as_ref() {
+        return Ok(Arc::clone(state));
+    }
+    let rev = Arc::new(AtomicU64::new(
+        GLOBAL_REVISION.load(Ordering::Acquire).max(1),
+    ));
+    let state = EngineState::open(resolve_default_data_dir(), rev)?;
+    *guard = Some(Arc::clone(&state));
+    Ok(state)
+}
+
+async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    blocking(f)
+        .await
+        .map_err(|e| format!("blocking task failed: {e}"))?
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    }
+}
+
+/// Core native engine interface for aPaste.
+#[module]
+pub struct APasteEngine;
+
+#[module]
+impl APasteEngine {
+    /// Returns `"pong"` to confirm the native Rust module is loaded and responsive.
+    pub fn ping() -> String {
+        "pong".to_owned()
+    }
+
+    /// Returns the monotonic mutation revision counter bumped on every capture or change.
+    pub fn get_revision() -> u64 {
+        GLOBAL_REVISION.load(Ordering::Acquire)
+    }
+
+    /// Initializes or re-binds the native engine storage under `dataDir` (optional) and returns runtime info JSON.
+    pub async fn init(data_dir: Option<String>) -> Result<String, String> {
+        run_blocking(move || {
+            let state = init_global_engine(data_dir)?;
+            let perms = state.backend.permission_status();
+            let info = InitInfo {
+                data_dir: state.data_dir.to_string_lossy().into_owned(),
+                revision: state.current_revision(),
+                platform: perms.platform,
+                accessibility_granted: perms.accessibility_granted,
+                direct_paste_supported: perms.direct_paste_supported,
+            };
+            serde_json::to_string(&info).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Returns the active local data directory path.
+    pub async fn get_data_dir() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            Ok(state.data_dir.to_string_lossy().into_owned())
+        })
+        .await
+    }
+
+    /// Resolves a relative media path (`blobs/...`, `thumbs/...`, `icons/...`) to an absolute file path.
+    pub async fn resolve_media_path(rel_path: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let abs = state
+                .media
+                .resolve_rel_path(&rel_path)
+                .map_err(|e| e.to_string())?;
+            Ok(abs.to_string_lossy().into_owned())
+        })
+        .await
+    }
+
+    /// Reads a relative media file and encodes it as a `data:<mime>;base64,...` URI.
+    pub async fn read_media_data_url(rel_path: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let bytes = state
+                .media
+                .read_rel_bytes(&rel_path)
+                .map_err(|e| e.to_string())?;
+            let mime = mime_for_path(Path::new(&rel_path));
+            let b64 = encode_base64(&bytes);
+            Ok(format!("data:{mime};base64,{b64}"))
+        })
+        .await
+    }
+
+    /// Starts background monitoring of OS clipboard changes.
+    pub async fn start_watcher() -> Result<bool, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            state.start_watcher_inner()
+        })
+        .await
+    }
+
+    /// Stops background OS clipboard monitoring.
+    pub async fn stop_watcher() -> Result<bool, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            state.stop_watcher_inner()
+        })
+        .await
+    }
+
+    /// Reads the current OS clipboard immediately, filters privacy flags/ignored apps, and stores any new clip.
+    pub async fn capture_now() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let item = state.capture_from_os()?;
+            serde_json::to_string(&item).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Captures an opaque handle/identifier of the currently active foreground window before showing the drawer.
+    pub async fn capture_foreground_target() -> Result<Option<String>, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            Ok(state.backend.capture_foreground_target())
+        })
+        .await
+    }
+
+    /// Deterministically ingests a test/synthetic clip payload JSON without touching the OS clipboard.
+    pub async fn ingest_clip(json: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let input: IngestClipInput =
+                serde_json::from_str(&json).map_err(|e| format!("invalid ingest JSON: {e}"))?;
+            let item = state.ingest_input(input)?;
+            serde_json::to_string(&item).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Queries clipboard history with optional search, item type, pinboard, limit, and offset JSON.
+    pub async fn query_items(params_json: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let params: QueryParams = if params_json.trim().is_empty() {
+                QueryParams::default()
+            } else {
+                serde_json::from_str(&params_json)
+                    .map_err(|e| format!("invalid query params JSON: {e}"))?
+            };
+            let (items, total) = state.db.query_items(&params).map_err(|e| e.to_string())?;
+            let result = QueryResult {
+                items,
+                total,
+                revision: state.current_revision(),
+            };
+            serde_json::to_string(&result).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Returns a single `ClipItem` JSON (or `"null"`) by ID.
+    pub async fn get_item(id: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let item = state.db.get_item(&id).map_err(|e| e.to_string())?;
+            serde_json::to_string(&item).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Deletes a clip by ID, removes it from Paste Stack, and cleans up orphaned media files.
+    pub async fn delete_item(id: String) -> Result<bool, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let deleted = state.db.delete_item(&id).map_err(|e| e.to_string())?;
+            if let Ok(mut stack) = state.stack.lock() {
+                stack.remove(&id);
+            }
+            if deleted {
+                if let Ok(refs) = state.db.referenced_media_paths() {
+                    let _ = state.media.cleanup_orphans(&refs);
+                }
+                state.bump_revision();
+            }
+            Ok(deleted)
+        })
+        .await
+    }
+
+    /// Renames a clip's title and returns the updated `ClipItem` JSON.
+    pub async fn rename_item(id: String, title: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let item = state
+                .db
+                .rename_item(&id, &title)
+                .map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&item).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Updates a clip's plain-text content, re-classifies it, and returns the updated `ClipItem` JSON.
+    pub async fn update_item_text(id: String, plain_text: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let item = state
+                .db
+                .update_item_text(&id, &plain_text)
+                .map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&item).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Toggles `is_pinned` on a clip and returns the updated `ClipItem` JSON.
+    pub async fn toggle_pin(id: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let item = state.db.toggle_pin(&id).map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&item).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Clears history entries (preserving pinned and pinboard-assigned items when `keepPinned` is `true`).
+    pub async fn clear_history(keep_pinned: bool) -> Result<u64, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let removed = state
+                .db
+                .clear_history(keep_pinned)
+                .map_err(|e| e.to_string())?;
+            if let Ok(mut stack) = state.stack.lock() {
+                if keep_pinned {
+                    let remaining_ids = stack.item_ids();
+                    for id in remaining_ids {
+                        if state.db.get_item(&id).ok().flatten().is_none() {
+                            stack.remove(&id);
+                        }
+                    }
+                } else {
+                    stack.clear();
+                }
+            }
+            if let Ok(refs) = state.db.referenced_media_paths() {
+                let _ = state.media.cleanup_orphans(&refs);
+            }
+            state.bump_revision();
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Enforces `max_items` and `retention_days` from current settings and sweeps orphaned media.
+    pub async fn enforce_retention() -> Result<u64, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+            let removed = state
+                .db
+                .enforce_retention(settings.max_items, settings.retention_days)
+                .map_err(|e| e.to_string())?;
+            if removed > 0 {
+                if let Ok(refs) = state.db.referenced_media_paths() {
+                    let _ = state.media.cleanup_orphans(&refs);
+                }
+                state.bump_revision();
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Sweeps orphaned media blobs and thumbnails no longer referenced by any clip.
+    pub async fn cleanup_orphaned_media() -> Result<u64, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let refs = state
+                .db
+                .referenced_media_paths()
+                .map_err(|e| e.to_string())?;
+            state
+                .media
+                .cleanup_orphans(&refs)
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Copies a clip to the OS clipboard without injecting paste, increments `use_count`, and returns `ClipItem` JSON.
+    pub async fn copy_item(id: String, plain_text_only: Option<bool>) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let item = state
+                .db
+                .get_item(&id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip item not found: {id}"))?;
+            state.write_item_to_clipboard(&item, plain_text_only.unwrap_or(false))?;
+            let updated = state.db.mark_used(&id).map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&updated).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Copies a clip to the OS clipboard and injects paste into `targetHint` if Direct Paste is enabled and permitted.
+    pub async fn paste_item(
+        id: String,
+        plain_text_only: Option<bool>,
+        target_hint: Option<String>,
+    ) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+            let item = state
+                .db
+                .get_item(&id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("clip item not found: {id}"))?;
+            let as_plain = plain_text_only.unwrap_or(settings.plain_text_default);
+            state.write_item_to_clipboard(&item, as_plain)?;
+            let _ = state.db.mark_used(&id).map_err(|e| e.to_string())?;
+            state.bump_revision();
+
+            let result = if settings.direct_paste {
+                state.backend.trigger_paste(target_hint.as_deref())
+            } else {
+                PasteResult {
+                    status: "copied_only".to_owned(),
+                    message: Some(
+                        "Direct paste disabled in settings; copied to clipboard.".to_owned(),
+                    ),
+                    needs_accessibility: false,
+                }
+            };
+            serde_json::to_string(&result).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Lists all pinboards with item counts as JSON.
+    pub async fn list_pinboards() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let boards = state.db.list_pinboards().map_err(|e| e.to_string())?;
+            serde_json::to_string(&boards).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Creates a new pinboard and returns it as JSON.
+    pub async fn create_pinboard(name: String, color: Option<String>) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let board = state
+                .db
+                .create_pinboard(&name, color.as_deref())
+                .map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&board).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Updates a pinboard's name, color, or sort order and returns the updated `Pinboard` JSON.
+    pub async fn update_pinboard(
+        id: String,
+        name: Option<String>,
+        color: Option<String>,
+        sort_order: Option<i64>,
+    ) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let board = state
+                .db
+                .update_pinboard(&id, name.as_deref(), color.as_deref(), sort_order)
+                .map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&board).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Deletes a pinboard by ID.
+    pub async fn delete_pinboard(id: String) -> Result<bool, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let deleted = state.db.delete_pinboard(&id).map_err(|e| e.to_string())?;
+            if deleted {
+                state.bump_revision();
+            }
+            Ok(deleted)
+        })
+        .await
+    }
+
+    /// Assigns a clip to a pinboard.
+    pub async fn assign_pinboard(clip_id: String, pinboard_id: String) -> Result<bool, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let added = state
+                .db
+                .assign_pinboard(&clip_id, &pinboard_id)
+                .map_err(|e| e.to_string())?;
+            state.bump_revision();
+            Ok(added)
+        })
+        .await
+    }
+
+    /// Removes a clip from a pinboard.
+    pub async fn remove_from_pinboard(
+        clip_id: String,
+        pinboard_id: String,
+    ) -> Result<bool, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let removed = state
+                .db
+                .remove_from_pinboard(&clip_id, &pinboard_id)
+                .map_err(|e| e.to_string())?;
+            if removed {
+                state.bump_revision();
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Returns the current `PasteStackState` (`{ enabled, items }`) JSON.
+    pub async fn get_paste_stack_state() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let stack_state = state.paste_stack_state_inner()?;
+            serde_json::to_string(&stack_state).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Enables or disables Paste Stack mode and returns the updated `PasteStackState` JSON.
+    pub async fn set_paste_stack_enabled(enabled: bool) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            {
+                let mut stack = state
+                    .stack
+                    .lock()
+                    .map_err(|_| "paste stack lock poisoned".to_owned())?;
+                stack.set_enabled(enabled);
+            }
+            state.bump_revision();
+            let stack_state = state.paste_stack_state_inner()?;
+            serde_json::to_string(&stack_state).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Appends an existing clip ID to the back of the Paste Stack queue and returns `PasteStackState` JSON.
+    pub async fn push_paste_stack(item_id: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            if state
+                .db
+                .get_item(&item_id)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err(format!("clip item not found: {item_id}"));
+            }
+            {
+                let mut stack = state
+                    .stack
+                    .lock()
+                    .map_err(|_| "paste stack lock poisoned".to_owned())?;
+                stack.push(item_id);
+            }
+            state.bump_revision();
+            let stack_state = state.paste_stack_state_inner()?;
+            serde_json::to_string(&stack_state).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Removes an item ID from the Paste Stack queue and returns `PasteStackState` JSON.
+    pub async fn remove_paste_stack_item(item_id: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            {
+                let mut stack = state
+                    .stack
+                    .lock()
+                    .map_err(|_| "paste stack lock poisoned".to_owned())?;
+                stack.remove(&item_id);
+            }
+            state.bump_revision();
+            let stack_state = state.paste_stack_state_inner()?;
+            serde_json::to_string(&stack_state).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Clears all queued items in the Paste Stack and returns `PasteStackState` JSON.
+    pub async fn clear_paste_stack() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            {
+                let mut stack = state
+                    .stack
+                    .lock()
+                    .map_err(|_| "paste stack lock poisoned".to_owned())?;
+                stack.clear();
+            }
+            state.bump_revision();
+            let stack_state = state.paste_stack_state_inner()?;
+            serde_json::to_string(&stack_state).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Pops the next item from the Paste Stack, writes it to clipboard, and triggers Direct Paste if enabled.
+    pub async fn paste_next_from_stack(
+        plain_text_only: Option<bool>,
+        target_hint: Option<String>,
+    ) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+
+            let mut popped_item: Option<ClipItem> = None;
+            loop {
+                let next_id = {
+                    let mut stack = state
+                        .stack
+                        .lock()
+                        .map_err(|_| "paste stack lock poisoned".to_owned())?;
+                    stack.pop_front()
+                };
+                let Some(id) = next_id else {
+                    break;
+                };
+                if let Some(found) = state.db.get_item(&id).map_err(|e| e.to_string())? {
+                    popped_item = Some(found);
+                    break;
+                }
+            }
+
+            let Some(item) = popped_item else {
+                let stack_state = state.paste_stack_state_inner()?;
+                let outcome = StackPasteOutcome {
+                    paste_result: PasteResult {
+                        status: "failed".to_owned(),
+                        message: Some("Paste Stack is empty.".to_owned()),
+                        needs_accessibility: false,
+                    },
+                    pasted_item: None,
+                    stack_state,
+                };
+                return serde_json::to_string(&outcome).map_err(|e| e.to_string());
+            };
+
+            let as_plain = plain_text_only.unwrap_or(settings.plain_text_default);
+            state.write_item_to_clipboard(&item, as_plain)?;
+            let updated_item = state.db.mark_used(&item.id).map_err(|e| e.to_string())?;
+            state.bump_revision();
+
+            let paste_result = if settings.direct_paste {
+                state.backend.trigger_paste(target_hint.as_deref())
+            } else {
+                PasteResult {
+                    status: "copied_only".to_owned(),
+                    message: Some(
+                        "Direct paste disabled in settings; copied to clipboard.".to_owned(),
+                    ),
+                    needs_accessibility: false,
+                }
+            };
+
+            let stack_state = state.paste_stack_state_inner()?;
+            let outcome = StackPasteOutcome {
+                paste_result,
+                pasted_item: Some(updated_item),
+                stack_state,
+            };
+            serde_json::to_string(&outcome).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Lists all configured ignored applications as JSON.
+    pub async fn list_ignored_apps() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let apps = state.db.list_ignored_apps().map_err(|e| e.to_string())?;
+            serde_json::to_string(&apps).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Adds or updates an ignored application rule and returns `IgnoredApp` JSON.
+    pub async fn add_ignored_app(app_id: String, app_name: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let app = state
+                .db
+                .add_ignored_app(&app_id, &app_name)
+                .map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&app).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Removes an ignored application rule by `appId`.
+    pub async fn remove_ignored_app(app_id: String) -> Result<bool, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let removed = state
+                .db
+                .remove_ignored_app(&app_id)
+                .map_err(|e| e.to_string())?;
+            if removed {
+                state.bump_revision();
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// Returns persisted `AppSettings` as JSON.
+    pub async fn get_settings() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+            serde_json::to_string(&settings).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Validates and persists `AppSettings` JSON, enforcing retention and returning normalized JSON.
+    pub async fn save_settings(settings_json: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let incoming: AppSettings = serde_json::from_str(&settings_json)
+                .map_err(|e| format!("invalid settings JSON: {e}"))?;
+            let saved = state
+                .db
+                .save_settings(&incoming)
+                .map_err(|e| e.to_string())?;
+            if let Ok(removed) = state
+                .db
+                .enforce_retention(saved.max_items, saved.retention_days)
+                && removed > 0
+                && let Ok(refs) = state.db.referenced_media_paths()
+            {
+                let _ = state.media.cleanup_orphans(&refs);
+            }
+            state.bump_revision();
+            serde_json::to_string(&saved).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Returns `PermissionStatus` JSON for Direct Paste capabilities on the current OS.
+    pub async fn get_permission_status() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let status = state.backend.permission_status();
+            serde_json::to_string(&status).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Prompts for OS Accessibility permission (on macOS) and returns whether Direct Paste is granted.
+    pub async fn request_accessibility_permission() -> Result<bool, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            Ok(state.backend.request_accessibility_permission())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgba};
+    use tempfile::tempdir;
+
+    fn make_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(w, h, |x, y| Rgba([x as u8, y as u8, 200, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn ping_returns_pong() {
+        assert_eq!(APasteEngine::ping(), "pong");
+    }
+
+    #[test]
+    fn engine_state_end_to_end_ingest_privacy_stack_and_media() {
+        let dir = tempdir().unwrap();
+        let rev = Arc::new(AtomicU64::new(1));
+        let state = EngineState::open(dir.path().to_path_buf(), rev).unwrap();
+
+        // Privacy filters: concealed & default ignored app
+        let skipped_concealed = state
+            .ingest_input(IngestClipInput {
+                text: Some("secret-token".to_owned()),
+                is_concealed: true,
+                ..IngestClipInput::default()
+            })
+            .unwrap();
+        assert!(skipped_concealed.is_none());
+
+        let skipped_1pw = state
+            .ingest_input(IngestClipInput {
+                text: Some("hunter2".to_owned()),
+                source_app_id: Some("com.1password.1password".to_owned()),
+                source_app_name: Some("1Password".to_owned()),
+                ..IngestClipInput::default()
+            })
+            .unwrap();
+        assert!(skipped_1pw.is_none());
+
+        // Valid ingest: image + stack auto-enqueue
+        {
+            let mut stack = state.stack.lock().unwrap();
+            stack.set_enabled(true);
+        }
+        let png = make_png_bytes(800, 600);
+        let b64 = encode_base64(&png);
+        let img_clip = state
+            .ingest_input(IngestClipInput {
+                image_base64: Some(b64),
+                source_app_id: Some("com.apple.Preview".to_owned()),
+                source_app_name: Some("Preview".to_owned()),
+                ..IngestClipInput::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(img_clip.item_type, ClipType::Image);
+        assert_eq!(img_clip.metadata.width, Some(800));
+        assert_eq!(img_clip.metadata.height, Some(600));
+        assert!(img_clip.blob_path.is_some());
+        assert!(img_clip.thumb_path.is_some());
+
+        let text_clip = state
+            .ingest_input(IngestClipInput {
+                text: Some("https://nsh.dev/docs".to_owned()),
+                ..IngestClipInput::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(text_clip.item_type, ClipType::Link);
+
+        let stack_state = state.paste_stack_state_inner().unwrap();
+        assert!(stack_state.enabled);
+        assert_eq!(stack_state.items.len(), 2);
+        assert_eq!(stack_state.items[0].id, img_clip.id);
+        assert_eq!(stack_state.items[1].id, text_clip.id);
+
+        // Deleting image clip removes blob & thumb via orphan cleanup
+        let blob_rel = img_clip.blob_path.clone().unwrap();
+        let thumb_rel = img_clip.thumb_path.clone().unwrap();
+        assert!(state.media.resolve_rel_path(&blob_rel).unwrap().exists());
+        assert!(state.media.resolve_rel_path(&thumb_rel).unwrap().exists());
+
+        assert!(state.db.delete_item(&img_clip.id).unwrap());
+        let refs = state.db.referenced_media_paths().unwrap();
+        let removed = state.media.cleanup_orphans(&refs).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!state.media.resolve_rel_path(&blob_rel).unwrap().exists());
+        assert!(!state.media.resolve_rel_path(&thumb_rel).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn async_module_api_works_with_blocking_offload() {
+        let dir = tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().into_owned();
+
+        let init_json = APasteEngine::init(Some(dir_str)).await.unwrap();
+        let init_val: serde_json::Value = serde_json::from_str(&init_json).unwrap();
+        assert!(init_val["revision"].as_u64().unwrap() >= 1);
+
+        let rev_before = APasteEngine::get_revision();
+        let clip_json = APasteEngine::ingest_clip(
+            r##"{"text":"#2563eb","sourceAppName":"Figma","sourceAppId":"com.figma.Desktop"}"##
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        let clip: ClipItem = serde_json::from_str(&clip_json).unwrap();
+        assert_eq!(clip.item_type, ClipType::Color);
+        assert_eq!(clip.metadata.color_hex.as_deref(), Some("#2563EB"));
+        assert!(APasteEngine::get_revision() > rev_before);
+
+        let query_json = APasteEngine::query_items("{}".to_owned()).await.unwrap();
+        let qr: QueryResult = serde_json::from_str(&query_json).unwrap();
+        assert_eq!(qr.total, 1);
+        assert_eq!(qr.items[0].id, clip.id);
+
+        // Pinboard, rename, toggle_pin, stack, settings, ignored apps roundtrips
+        let renamed_json = APasteEngine::rename_item(clip.id.clone(), "Brand Blue".to_owned())
+            .await
+            .unwrap();
+        let renamed: ClipItem = serde_json::from_str(&renamed_json).unwrap();
+        assert_eq!(renamed.title, "Brand Blue");
+
+        let pinned_json = APasteEngine::toggle_pin(clip.id.clone()).await.unwrap();
+        let pinned: ClipItem = serde_json::from_str(&pinned_json).unwrap();
+        assert!(pinned.is_pinned);
+
+        let pb_json =
+            APasteEngine::create_pinboard("Design".to_owned(), Some("#3B82F6".to_owned()))
+                .await
+                .unwrap();
+        let pb: crate::model::Pinboard = serde_json::from_str(&pb_json).unwrap();
+        assert!(
+            APasteEngine::assign_pinboard(clip.id.clone(), pb.id.clone())
+                .await
+                .unwrap()
+        );
+
+        let stack_json = APasteEngine::set_paste_stack_enabled(true).await.unwrap();
+        let stack_state: PasteStackState = serde_json::from_str(&stack_json).unwrap();
+        assert!(stack_state.enabled);
+
+        let stack_json = APasteEngine::push_paste_stack(clip.id.clone())
+            .await
+            .unwrap();
+        let stack_state: PasteStackState = serde_json::from_str(&stack_json).unwrap();
+        assert_eq!(stack_state.items.len(), 1);
+
+        let perms_json = APasteEngine::get_permission_status().await.unwrap();
+        let perms: crate::model::PermissionStatus = serde_json::from_str(&perms_json).unwrap();
+        assert!(!perms.platform.is_empty());
+
+        let settings_json = APasteEngine::get_settings().await.unwrap();
+        let mut settings: AppSettings = serde_json::from_str(&settings_json).unwrap();
+        settings.theme = "dark".to_owned();
+        let saved_json = APasteEngine::save_settings(serde_json::to_string(&settings).unwrap())
+            .await
+            .unwrap();
+        let saved: AppSettings = serde_json::from_str(&saved_json).unwrap();
+        assert_eq!(saved.theme, "dark");
+
+        // Clean shutdown of any state before tempdir drops
+        let _ = APasteEngine::stop_watcher().await.unwrap();
+    }
+}

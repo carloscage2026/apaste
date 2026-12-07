@@ -1,0 +1,692 @@
+//! Windows Win32 clipboard listener, privacy format filtering, foreground process lookup,
+//! and `SendInput` Direct Paste backend.
+
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use windows::{
+    Win32::{
+        Foundation::{
+            BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM,
+        },
+        System::{
+            DataExchange::{
+                AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+                GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+                RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+            },
+            Memory::{
+                GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+            },
+            Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+            Threading::{
+                AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
+        UI::{
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+                KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+                VK_SHIFT, VK_V,
+            },
+            Shell::{DROPFILES, DragQueryFileW, HDROP},
+            WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow,
+                MSG, PostMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_USER, WNDCLASS_STYLES,
+                WNDCLASSW,
+            },
+        },
+    },
+    core::{PCWSTR, PWSTR, w},
+};
+
+use crate::{
+    model::{PasteResult, PermissionStatus},
+    platform::{
+        ClipboardSnapshot, ClipboardWritePayload, PlatformBackend, PlatformError, WatcherHandle,
+        dib_to_png, extract_cf_html, png_to_dib, wrap_cf_html,
+    },
+};
+
+const WM_STOP_WATCHER: u32 = WM_USER + 1;
+
+/// Windows Win32 platform backend.
+pub struct WindowsBackend {
+    last_written_seq: Arc<AtomicU32>,
+}
+
+impl WindowsBackend {
+    /// Creates a new Windows backend instance.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            last_written_seq: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
+struct ClipboardGuard;
+
+impl ClipboardGuard {
+    fn open() -> Result<Self, PlatformError> {
+        for attempt in 0..6 {
+            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+                return Ok(Self);
+            }
+            if attempt < 5 {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        Err(PlatformError::Clipboard(
+            "OpenClipboard failed after retries".to_owned(),
+        ))
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+struct WindowsWatcher {
+    stop_flag: Arc<AtomicBool>,
+    hwnd_raw: Arc<AtomicIsize>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WatcherHandle for WindowsWatcher {
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let raw = self.hwnd_raw.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            let _ = unsafe { PostMessageW(hwnd, WM_STOP_WATCHER, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+impl Drop for WindowsWatcher {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl PlatformBackend for WindowsBackend {
+    fn permission_status(&self) -> PermissionStatus {
+        PermissionStatus {
+            platform: "windows".to_owned(),
+            accessibility_granted: true,
+            direct_paste_supported: true,
+        }
+    }
+
+    fn request_accessibility_permission(&self) -> bool {
+        true
+    }
+
+    fn capture_foreground_target(&self) -> Option<String> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            None
+        } else {
+            Some((hwnd.0 as isize).to_string())
+        }
+    }
+
+    fn read_clipboard(&self) -> Result<Option<ClipboardSnapshot>, PlatformError> {
+        let _guard = ClipboardGuard::open()?;
+        let (app_id, app_name) = read_foreground_app();
+
+        // Mandatory Windows privacy markers checked BEFORE reading clipboard payloads.
+        if is_windows_privacy_marked() {
+            return Ok(Some(ClipboardSnapshot {
+                source_app_id: app_id,
+                source_app_name: app_name,
+                is_concealed: true,
+                ..ClipboardSnapshot::default()
+            }));
+        }
+
+        let file_paths = read_cf_hdrop();
+        let image_png = if file_paths.is_empty() {
+            read_clipboard_image()
+        } else {
+            None
+        };
+        let html = read_cf_html();
+        let text = read_cf_unicode_text();
+
+        if file_paths.is_empty() && image_png.is_none() && html.is_none() && text.is_none() {
+            return Ok(None);
+        }
+
+        Ok(Some(ClipboardSnapshot {
+            text,
+            html,
+            image_png,
+            file_paths,
+            source_app_id: app_id,
+            source_app_name: app_name,
+            source_app_icon_path: None,
+            source_app_icon_png: None,
+            is_concealed: false,
+        }))
+    }
+
+    fn write_clipboard(&self, payload: &ClipboardWritePayload) -> Result<(), PlatformError> {
+        let _guard = ClipboardGuard::open()?;
+        unsafe { EmptyClipboard() }
+            .map_err(|e| PlatformError::Clipboard(format!("EmptyClipboard failed: {e}")))?;
+
+        match payload {
+            ClipboardWritePayload::Text(text) => {
+                set_unicode_text(text)?;
+            }
+            ClipboardWritePayload::RichText { plain, html } => {
+                set_unicode_text(plain)?;
+                let html_fmt = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
+                if html_fmt != 0 {
+                    let framed = wrap_cf_html(html);
+                    let mut bytes = framed.into_bytes();
+                    bytes.push(0);
+                    let _ = set_global_bytes(html_fmt, &bytes);
+                }
+            }
+            ClipboardWritePayload::ImagePng(png) => {
+                let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+                let mut wrote = false;
+                if png_fmt != 0 && set_global_bytes(png_fmt, png).is_ok() {
+                    wrote = true;
+                }
+                if let Some(dib) = png_to_dib(png)
+                    && set_global_bytes(u32::from(CF_DIB.0), &dib).is_ok()
+                {
+                    wrote = true;
+                }
+                if !wrote {
+                    return Err(PlatformError::Clipboard(
+                        "failed to write PNG/DIB to Windows clipboard".to_owned(),
+                    ));
+                }
+            }
+            ClipboardWritePayload::Files(paths) => {
+                if paths.is_empty() {
+                    return Err(PlatformError::InvalidPayload(
+                        "empty file path list".to_owned(),
+                    ));
+                }
+                set_hdrop_files(paths)?;
+            }
+        }
+
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        self.last_written_seq.store(seq, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn trigger_paste(&self, target_hint: Option<&str>) -> PasteResult {
+        if let Some(raw) = target_hint
+            && let Ok(ptr_val) = raw.trim().parse::<isize>()
+            && ptr_val != 0
+        {
+            let target = HWND(ptr_val as *mut c_void);
+            if unsafe { IsWindow(target) }.as_bool() {
+                restore_foreground_window(target);
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+
+        release_held_modifiers();
+
+        let inputs = [
+            key_input(VK_CONTROL, false),
+            key_input(VK_V, false),
+            key_input(VK_V, true),
+            key_input(VK_CONTROL, true),
+        ];
+
+        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        if sent < inputs.len() as u32 {
+            return PasteResult {
+                status: "copied_only".to_owned(),
+                message: Some(
+                    "Direct paste was blocked (target window may be elevated). Content copied to clipboard — press Ctrl+V manually."
+                        .to_owned(),
+                ),
+                needs_accessibility: false,
+            };
+        }
+
+        PasteResult {
+            status: "pasted".to_owned(),
+            message: None,
+            needs_accessibility: false,
+        }
+    }
+
+    fn start_watcher(
+        &self,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn WatcherHandle>, PlatformError> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let hwnd_clone = Arc::clone(&hwnd_raw);
+        let last_seq = Arc::clone(&self.last_written_seq);
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+        let handle = thread::Builder::new()
+            .name("apaste-win32-clipboard-watcher".to_owned())
+            .spawn(move || {
+                let class_name: Vec<u16> =
+                    format!("aPasteClipboardWatcher_{}\0", std::process::id())
+                        .encode_utf16()
+                        .collect();
+
+                let wc = WNDCLASSW {
+                    style: WNDCLASS_STYLES(0),
+                    lpfnWndProc: Some(watcher_wnd_proc),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                unsafe { RegisterClassW(&wc) };
+
+                let hwnd = match unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(class_name.as_ptr()),
+                        w!("aPasteClipboardWatcher"),
+                        WINDOW_STYLE(0),
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        None,
+                        None,
+                        None,
+                    )
+                } {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {e}")));
+                        return;
+                    }
+                };
+
+                if let Err(e) = unsafe { AddClipboardFormatListener(hwnd) } {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    let _ = ready_tx.send(Err(format!("AddClipboardFormatListener failed: {e}")));
+                    return;
+                }
+
+                hwnd_clone.store(hwnd.0 as isize, Ordering::SeqCst);
+                let _ = ready_tx.send(Ok(()));
+
+                let mut msg = MSG::default();
+                while !stop_clone.load(Ordering::SeqCst) {
+                    let ret = unsafe { GetMessageW(&mut msg, hwnd, 0, 0) };
+                    if ret.0 <= 0 {
+                        break;
+                    }
+                    if msg.message == WM_STOP_WATCHER {
+                        break;
+                    }
+                    if msg.message == WM_CLIPBOARDUPDATE {
+                        let seq = unsafe { GetClipboardSequenceNumber() };
+                        if seq != 0 && seq == last_seq.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        on_change();
+                        continue;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
+                let _ = unsafe { DestroyWindow(hwnd) };
+                hwnd_clone.store(0, Ordering::SeqCst);
+            })
+            .map_err(|e| PlatformError::Clipboard(format!("failed to spawn Win32 watcher: {e}")))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Box::new(WindowsWatcher {
+                stop_flag,
+                hwnd_raw,
+                handle: Some(handle),
+            })),
+            Ok(Err(msg)) => {
+                let _ = handle.join();
+                Err(PlatformError::Clipboard(msg))
+            }
+            Err(e) => {
+                let _ = handle.join();
+                Err(PlatformError::Clipboard(format!(
+                    "Win32 watcher startup channel closed: {e}"
+                )))
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn watcher_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn is_windows_privacy_marked() -> bool {
+    let exclude_fmt =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    if exclude_fmt != 0 && unsafe { IsClipboardFormatAvailable(exclude_fmt) }.is_ok() {
+        return true;
+    }
+
+    let history_fmt = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+    if history_fmt != 0
+        && unsafe { IsClipboardFormatAvailable(history_fmt) }.is_ok()
+        && let Some(bytes) = read_global_bytes(history_fmt)
+        && bytes.len() >= 4
+    {
+        let allowed = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if allowed == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_global_bytes(format: u32) -> Option<Vec<u8>> {
+    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    if size == 0 {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+    let owned = slice.to_vec();
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    Some(owned)
+}
+
+fn read_cf_unicode_text() -> Option<String> {
+    let raw = read_global_bytes(u32::from(CF_UNICODETEXT.0))?;
+    let u16_len = raw.len() / 2;
+    let mut wide = Vec::with_capacity(u16_len);
+    let (chunks, _) = raw.as_chunks::<2>();
+    for chunk in chunks {
+        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if unit == 0 {
+            break;
+        }
+        wide.push(unit);
+    }
+    if wide.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&wide))
+    }
+}
+
+fn read_cf_html() -> Option<String> {
+    let fmt = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
+    if fmt == 0 || unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+        return None;
+    }
+    let bytes = read_global_bytes(fmt)?;
+    extract_cf_html(&bytes)
+}
+
+fn read_clipboard_image() -> Option<Vec<u8>> {
+    let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if png_fmt != 0
+        && unsafe { IsClipboardFormatAvailable(png_fmt) }.is_ok()
+        && let Some(bytes) = read_global_bytes(png_fmt)
+        && !bytes.is_empty()
+    {
+        return Some(bytes);
+    }
+
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_DIB.0)) }.is_ok()
+        && let Some(dib) = read_global_bytes(u32::from(CF_DIB.0))
+    {
+        return dib_to_png(&dib);
+    }
+    None
+}
+
+fn read_cf_hdrop() -> Vec<String> {
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_err() {
+        return Vec::new();
+    }
+    let Ok(handle) = (unsafe { GetClipboardData(u32::from(CF_HDROP.0)) }) else {
+        return Vec::new();
+    };
+    let hdrop = HDROP(handle.0);
+    let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let needed = unsafe { DragQueryFileW(hdrop, i, None) };
+        if needed == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+        if written > 0
+            && let Some(slice) = buf.get(..written as usize)
+        {
+            paths.push(String::from_utf16_lossy(slice));
+        }
+    }
+    paths
+}
+
+fn read_foreground_app() -> (Option<String>, Option<String>) {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return (None, None);
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return (None, None);
+    }
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return (None, None);
+    };
+
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    let _ = unsafe { CloseHandle(proc_handle) };
+
+    if ok.is_err() || len == 0 {
+        return (None, None);
+    }
+
+    let full_path = buf
+        .get(..len as usize)
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default();
+    if full_path.is_empty() {
+        return (None, None);
+    }
+    let path = Path::new(&full_path);
+    let exe_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    let display_name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    (exe_name.or(Some(full_path)), display_name)
+}
+
+fn set_unicode_text(text: &str) -> Result<(), PlatformError> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let mut bytes = Vec::with_capacity(wide.len() * 2);
+    for unit in wide {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    set_global_bytes(u32::from(CF_UNICODETEXT.0), &bytes)
+}
+
+fn set_hdrop_files(paths: &[String]) -> Result<(), PlatformError> {
+    let header_size = size_of::<DROPFILES>();
+    let dropfiles = DROPFILES {
+        pFiles: header_size as u32,
+        pt: Default::default(),
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+    let mut wide_units: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_units.extend(p.encode_utf16());
+        wide_units.push(0);
+    }
+    wide_units.push(0);
+
+    let mut buf = vec![0u8; header_size + wide_units.len() * 2];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&raw const dropfiles).cast::<u8>(),
+            buf.as_mut_ptr(),
+            header_size,
+        );
+    }
+    for (idx, unit) in wide_units.iter().enumerate() {
+        let le = unit.to_le_bytes();
+        let pos = header_size + idx * 2;
+        buf[pos] = le[0];
+        buf[pos + 1] = le[1];
+    }
+
+    set_global_bytes(u32::from(CF_HDROP.0), &buf)
+}
+
+fn set_global_bytes(format: u32, bytes: &[u8]) -> Result<(), PlatformError> {
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) }
+        .map_err(|e| PlatformError::Clipboard(format!("GlobalAlloc failed: {e}")))?;
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        let _ = unsafe { GlobalFree(hglobal) };
+        return Err(PlatformError::Clipboard(
+            "GlobalLock returned null".to_owned(),
+        ));
+    }
+    if !bytes.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+        }
+    }
+    let _ = unsafe { GlobalUnlock(hglobal) };
+
+    if let Err(e) = unsafe { SetClipboardData(format, HANDLE(hglobal.0)) } {
+        let _ = unsafe { GlobalFree(hglobal) };
+        return Err(PlatformError::Clipboard(format!(
+            "SetClipboardData({format}) failed: {e}"
+        )));
+    }
+    Ok(())
+}
+
+fn restore_foreground_window(target: HWND) {
+    let current_tid = unsafe { GetCurrentThreadId() };
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_tid = if !fg.is_invalid() {
+        unsafe { GetWindowThreadProcessId(fg, None) }
+    } else {
+        0
+    };
+    let target_tid = unsafe { GetWindowThreadProcessId(target, None) };
+
+    let attached_fg = fg_tid != 0
+        && fg_tid != current_tid
+        && unsafe { AttachThreadInput(current_tid, fg_tid, true) }.as_bool();
+    let attached_target = target_tid != 0
+        && target_tid != current_tid
+        && target_tid != fg_tid
+        && unsafe { AttachThreadInput(current_tid, target_tid, true) }.as_bool();
+
+    let _ = unsafe { SetForegroundWindow(target) };
+
+    if attached_target {
+        let _ = unsafe { AttachThreadInput(current_tid, target_tid, false) };
+    }
+    if attached_fg {
+        let _ = unsafe { AttachThreadInput(current_tid, fg_tid, false) };
+    }
+}
+
+fn release_held_modifiers() {
+    let modifiers = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_CONTROL];
+    let mut release = Vec::new();
+    for vk in modifiers {
+        let state = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
+        if (state as u16 & 0x8000) != 0 {
+            release.push(key_input(vk, true));
+        }
+    }
+    if !release.is_empty() {
+        let _ = unsafe { SendInput(&release, size_of::<INPUT>() as i32) };
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}

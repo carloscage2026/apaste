@@ -1,0 +1,131 @@
+{
+  "app": {
+    "name": "aPaste",
+    "tagline": "快速、本地优先的剪贴板历史",
+    "statusReady": "引擎就绪 (%{status})"
+  },
+  "common": {
+    "searchPlaceholder": "搜索剪贴板历史…",
+    "empty": "暂无剪贴板记录",
+    "copy": "复制",
+    "paste": "粘贴",
+    "delete": "删除",
+    "settings": "设置",
+    "quit": "退出 aPaste"
+  },
+  "tray": {
+    "tooltip": "aPaste — 剪贴板管理器",
+    "showWindow": "显示 aPaste",
+    "pauseMonitoring": "暂停监听",
+    "resumeMonitoring": "恢复监听"
+  },
+  "drawer": {
+    "searchPlaceholder": "搜索剪贴内容、应用、网址…",
+    "allTypes": "全部类型",
+    "emptyTitle": "剪贴板历史为空",
+    "emptyDescription": "复制文本、链接、图片、文件或颜色后将显示在这里。",
+    "noResultsTitle": "未找到匹配记录",
+    "noResultsDescription": "请尝试更换关键词、类型筛选或看板。",
+    "historyTab": "剪贴板历史",
+    "addPinboard": "新建看板",
+    "newPinboardTitle": "创建看板",
+    "newPinboardPlaceholder": "输入看板名称…",
+    "pasteStackToggle": "顺序粘贴栈",
+    "openSettings": "设置"
+  },
+  "types": {
+    "all": "全部",
+    "text": "文本",
+    "link": "链接",
+    "image": "图片",
+    "file": "文件",
+    "color": "颜色",
+    "code": "代码",
+    "rich_text": "富文本"
+  },
+  "card": {
+    "paste": "粘贴",
+    "pastePlain": "纯文本粘贴",
+    "copy": "复制",
+    "pin": "固定",
+    "unpin": "取消固定",
+    "addToStack": "加入粘贴栈",
+    "addToPinboard": "添加到看板",
+    "removeFromPinboard": "从看板移除",
+    "preview": "快速预览",
+    "rename": "重命名",
+    "delete": "删除",
+    "chars": "%{count} 个字符",
+    "lines": "%{count} 行",
+    "files": "%{count} 个文件"
+  },
+  "stack": {
+    "title": "顺序粘贴栈",
+    "active": "正在收集",
+    "inactive": "已暂停",
+    "empty": "粘贴栈为空",
+    "pasteNext": "粘贴下一项",
+    "clear": "清空栈",
+    "hint": "复制的内容将按先进先出顺序入队，可依次逐条粘贴。"
+  },
+  "preview": {
+    "title": "快速预览",
+    "close": "关闭",
+    "sourceApp": "来源应用",
+    "createdAt": "采集时间",
+    "size": "大小",
+    "copyPlain": "复制为纯文本",
+    "pasteNow": "立即粘贴"
+  },
+  "settings": {
+    "title": "设置",
+    "tabs": {
+      "general": "通用",
+      "privacy": "隐私",
+      "pinboards": "看板",
+      "updates": "更新"
+    },
+    "hotkey": "呼出抽屉快捷键",
+    "stackHotkey": "粘贴栈快捷键",
+    "directPaste": "直接粘贴",
+    "directPasteDesc": "选中剪贴记录时自动粘贴到当前焦点应用",
+    "plainTextDefault": "默认纯文本粘贴",
+    "launchAtLogin": "开机自启动",
+    "theme": "外观主题",
+    "themeSystem": "跟随系统",
+    "themeLight": "浅色",
+    "themeDark": "深色",
+    "retentionDays": "历史保留天数",
+    "maxItems": "最大保留条数",
+    "clearHistory": "清空历史记录",
+    "clearHistoryConfirm": "确定清空所有未固定的剪贴板历史吗？已固定记录与看板内容将被保留。",
+    "ignoredApps": "隐私忽略应用",
+    "addAppId": "应用标识或进程名",
+    "addAppName": "显示名称",
+    "addApp": "添加应用",
+    "accessibilityStatus": "辅助功能权限",
+    "accessibilityGranted": "已授权",
+    "accessibilityMissing": "未授权",
+    "accessibilityRequest": "请求权限",
+    "updateChannel": "更新通道",
+    "channelStable": "稳定版",
+    "channelBeta": "测试版",
+    "checkUpdates": "检查更新",
+    "checkingUpdates": "正在检查更新…",
+    "upToDate": "已是最新版本",
+    "updateAvailable": "发现新版本",
+    "downloadUpdate": "下载更新",
+    "downloading": "正在下载更新…",
+    "installAndRestart": "安装并重启",
+    "installOnQuit": "退出时安装"
+  },
+  "status": {
+    "pasted": "已粘贴",
+    "copiedOnly": "已复制到剪贴板，请手动粘贴",
+    "copied": "已复制到剪贴板",
+    "accessibilityFallback": "已复制到剪贴板 — 请授予辅助功能权限以启用直接粘贴",
+    "stackPasted": "已粘贴栈内下一项",
+    "stackEmpty": "粘贴栈为空",
+    "historyCleared": "已清除 %{count} 条记录"
+  }
+}

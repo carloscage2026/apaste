@@ -1,0 +1,162 @@
+/** Semantic content category of a captured clipboard entry. */
+export type ClipType =
+  | "text"
+  | "link"
+  | "image"
+  | "file"
+  | "color"
+  | "code"
+  | "rich_text";
+
+/** Filter value for clip type selection in the drawer header. */
+export type ClipTypeFilter = ClipType | "all";
+
+/** Supported UI theme preferences persisted in {@link AppSettings}. */
+export type ThemePreference = "system" | "light" | "dark";
+
+/** Supported auto-updater release channels persisted in {@link AppSettings}. */
+export type UpdateChannel = "stable" | "beta";
+
+/** Outcome status returned by copy/paste operations. */
+export type PasteStatus = "pasted" | "copied_only" | "failed";
+
+/** Lifecycle status for application update checks and downloads. */
+export type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "upToDate"
+  | "error";
+
+/** Type-specific metadata attached to a {@link ClipItem}. */
+export interface ClipMetadata {
+  width: number | null;
+  height: number | null;
+  byte_size: number | null;
+  file_paths: string[] | null;
+  color_hex: string | null;
+  domain: string | null;
+  language: string | null;
+  char_count: number | null;
+  line_count: number | null;
+}
+
+/** A persisted clipboard history record returned by the native engine. */
+export interface ClipItem {
+  id: string;
+  content_hash: string;
+  item_type: ClipType;
+  title: string;
+  plain_text: string | null;
+  rich_content: string | null;
+  blob_path: string | null;
+  thumb_path: string | null;
+  metadata: ClipMetadata;
+  source_app_id: string | null;
+  source_app_name: string | null;
+  source_app_icon: string | null;
+  source_accent: string | null;
+  is_pinned: boolean;
+  use_count: number;
+  created_at: number;
+  updated_at: number;
+  last_used_at: number | null;
+  deleted_at: number | null;
+  pinboard_ids: string[];
+}
+
+/** A user-defined pinboard for organizing clips. */
+export interface Pinboard {
+  id: string;
+  name: string;
+  color: string;
+  sort_order: number;
+  created_at: number;
+  item_count: number;
+}
+
+/** Snapshot of the Paste Stack FIFO queue and collection mode. */
+export interface PasteStackState {
+  enabled: boolean;
+  items: ClipItem[];
+}
+
+/** An application excluded from clipboard history capture. */
+export interface IgnoredApp {
+  app_id: string;
+  app_name: string;
+  created_at: number;
+}
+
+/** Persistent user preferences stored by the native engine. */
+export interface AppSettings {
+  hotkey: string;
+  stack_hotkey: string;
+  direct_paste: boolean;
+  plain_text_default: boolean;
+  retention_days: number;
+  max_items: number;
+  theme: ThemePreference;
+  launch_at_login: boolean;
+  update_channel: UpdateChannel;
+  sound_effects: boolean;
+}
+
+/** Filter and pagination parameters sent to `APasteEngine.queryItems`. */
+export interface QueryParams {
+  search?: string | null;
+  item_type?: string | null;
+  pinboard_id?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+/** Paginated clipboard history query response including engine revision. */
+export interface QueryResult {
+  items: ClipItem[];
+  total: number;
+  revision: number;
+}
+
+/** Outcome of a copy or Direct Paste action. */
+export interface PasteResult {
+  status: PasteStatus;
+  message: string | null;
+  needs_accessibility: boolean;
+}
+
+/** Platform capability and OS permission status for Direct Paste. */
+export interface PermissionStatus {
+  platform: string;
+  accessibility_granted: boolean;
+  direct_paste_supported: boolean;
+}
+
+/** Runtime details returned by `APasteEngine.init`. */
+export interface InitInfo {
+  data_dir: string;
+  revision: number;
+  platform: string;
+  accessibility_granted: boolean;
+  direct_paste_supported: boolean;
+}
+
+/** Response returned by `APasteEngine.pasteNextFromStack`. */
+export interface StackPasteResponse {
+  paste_result: PasteResult;
+  pasted_item: ClipItem | null;
+  stack_state: PasteStackState;
+}
+
+/** Reactive updater state exposed to the Settings Updates panel. */
+export interface UpdateState {
+  status: UpdateStatus;
+  version: string | null;
+  notes: string | null;
+  progress: number | null;
+  error: string | null;
+  canInstall?: boolean;
+  url?: string | null;
+}

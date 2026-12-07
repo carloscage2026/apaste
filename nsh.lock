@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "apaste-native",
+      "version": "0.1.0",
+      "path": "ext/apaste-native",
+      "module": "apaste-native"
+    }
+  ]
+}
