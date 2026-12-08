@@ -19,6 +19,9 @@ aPaste 严格遵循 **SemVer 2.0.0**（`MAJOR.MINOR.PATCH[-PRERELEASE]`）：
 
 1. `nsh.json` 中的 `"version"` 字段
 2. `ext/apaste-native/Cargo.toml` 中的 `package.version` 字段（以及对应更新后的 `Cargo.lock`）
+3. `nsh.json` 中 `dependencies.apaste-native.version` 的版本要求（见下）
+
+> **预发布版本与依赖版本要求**：`nsh check` 会校验 `ext/apaste-native` 的版本是否满足 `nsh.json` 中对它的版本要求。按 SemVer 规则，预发布版本（如 `0.1.2-beta.1`）只匹配**与自己同一个 `主.次.修`、且自带预发布标识**的要求，默认的 `*` 与 `>=0.1.0-0` 都不接受它，`nsh check` 会失败，发版工作流随之失败。因此 `dependencies.apaste-native.version` 要写成 `>=X.Y.Z-0`（`X.Y.Z` 为本次发布的 `主.次.修`）。它同时接受 `X.Y.Z-beta.N`、`X.Y.Z` 及更高版本，所以同一个 `主.次.修` 下的所有 beta 与正式版无需再改；**发布新的 `主.次.修` 时（例如从 `0.1.2` 到 `0.2.0-beta.1`）要同步改成 `>=0.2.0-0`**。
 
 ---
 

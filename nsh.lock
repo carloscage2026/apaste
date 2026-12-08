@@ -3,7 +3,7 @@
   "packages": [
     {
       "name": "apaste-native",
-      "version": "0.1.1",
+      "version": "0.1.2-beta.1",
       "path": "ext/apaste-native",
       "module": "apaste-native"
     }

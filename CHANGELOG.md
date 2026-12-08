@@ -8,6 +8,13 @@
 
 ## [Unreleased]
 
+## [0.1.2-beta.1] - 2026-12-08
+
+> **Beta 预发布**：新增 Windows 键组合快捷键与应用图标，请在 Windows 上重点验证：
+> 录制 `Win + V` 后不弹开始菜单或系统剪贴板历史；`Win + V` 能在任意应用中呼出抽屉；松开 Win 键不弹开始菜单；
+> 按住不重复触发；窗口、任务栏、安装器与开始菜单显示应用图标。
+> 焦点在管理员权限窗口时 `Win + V` 不会触发（UIPI），属预期限制。遇到问题请到 Issues 反馈。
+
 ### 新增（Added）
 
 - **Windows 键组合快捷键（如 `Win + V`）**：设置页可以录制含 Win 键的组合，并真正生效。`GlobalShortcut`（`RegisterHotKey`）被系统拒绝后，由新增的原生键盘钩子（`ext/apaste-native/src/hotkey.rs`、`platform/windows.rs`）接管，匹配时吞掉按键并注入掩码键避免弹出开始菜单；前端新增 `src/store/nativeHotkeys.ts` 负责注册与 50 ms 轮询。焦点在管理员权限窗口时钩子不触发（UIPI），属预期限制。
