@@ -32,6 +32,7 @@ import {
   togglePasteStack,
   triggerSyncNow,
   unregisterNativeHotkey,
+  wasRecentlyDismissedExternally,
 } from "./src/store";
 import type { NativeHotkeyId } from "./src/store";
 import { DrawerWindow } from "./src/windows/DrawerWindow";
@@ -193,6 +194,9 @@ export function App() {
         icon: trayIcon,
         tooltip: t("app.name"),
         onClick: (event) => {
+          if (!isDrawerOpen() && wasRecentlyDismissedExternally(250)) {
+            return;
+          }
           void handleToggleDrawer(event?.bounds ?? null);
         },
         menu: [
@@ -340,6 +344,9 @@ export function App() {
     const unsubQuit = Application.on("quit", () =>
       Promise.all([
         APasteEngine.stopShortcutCapture().catch(() => undefined),
+        typeof APasteEngine.stopOutsideClickMonitor === "function"
+          ? APasteEngine.stopOutsideClickMonitor().catch(() => undefined)
+          : Promise.resolve(undefined),
         stopNativeHotkeys(),
         APasteEngine.stopWatcher().catch(() => undefined),
       ]).then(() => undefined),

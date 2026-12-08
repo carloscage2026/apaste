@@ -21,7 +21,7 @@ use crate::{
     model::{ActiveDisplayContext, PasteResult, PermissionStatus},
     platform::{
         CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, HotkeyHookHandle,
-        PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
+        OutsideClickHandle, PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
     },
 };
 
@@ -242,6 +242,17 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError> {
+        Ok(None)
+    }
+
+    fn activate_own_window(&self, _title_hint: Option<&str>) -> bool {
+        false
+    }
+
+    fn start_outside_click_monitor(
+        &self,
+        _on_outside_click: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Box<dyn OutsideClickHandle>>, PlatformError> {
         Ok(None)
     }
 }

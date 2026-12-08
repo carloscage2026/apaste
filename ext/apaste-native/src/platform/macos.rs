@@ -30,7 +30,8 @@ use crate::{
     },
     platform::{
         CapturedKeyEvent, CapturedKeyModifiers, ClipboardSnapshot, ClipboardWritePayload,
-        HotkeyHookHandle, PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
+        HotkeyHookHandle, OutsideClickHandle, PlatformBackend, PlatformError,
+        ShortcutCaptureHandle, WatcherHandle,
         keycodes::{code_to_fallback_key, macos_keycode_to_code},
     },
 };
@@ -608,6 +609,17 @@ impl PlatformBackend for MacOsBackend {
     fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError> {
         // `GlobalShortcut` already claims every combination macOS lets an app claim, and the
         // shell reserves no Cmd combination that needs a hook. Nothing to fall back to.
+        Ok(None)
+    }
+
+    fn activate_own_window(&self, _title_hint: Option<&str>) -> bool {
+        false
+    }
+
+    fn start_outside_click_monitor(
+        &self,
+        _on_outside_click: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Box<dyn OutsideClickHandle>>, PlatformError> {
         Ok(None)
     }
 }

@@ -62,6 +62,7 @@ const _isPreviewOpen = computed<boolean>(() => _previewClip() !== null);
 
 const pendingMediaLoads = new Map<string, Promise<string | null>>();
 let querySeq = 0;
+let lastExternalDismissAt = 0;
 
 function clampIndex(idx: number, length: number): number {
   if (length <= 0 || !Number.isFinite(idx)) {
@@ -476,8 +477,20 @@ export function openDrawer(
   void syncIfRevisionChanged();
 }
 
+/**
+ * Returns `true` if the drawer was dismissed by blur or an outside click within `windowMs`.
+ * Used to avoid re-opening the drawer when a tray-icon mousedown dismissed it right before
+ * the tray's click callback fires on mouseup.
+ */
+export function wasRecentlyDismissedExternally(windowMs = 250): boolean {
+  return lastExternalDismissAt > 0 && Date.now() - lastExternalDismissAt < windowMs;
+}
+
 /** Closes the bottom drawer and dismisses Quick Preview. */
-export function closeDrawer(): void {
+export function closeDrawer(reason: "internal" | "external" = "internal"): void {
+  if (reason === "external" && _drawerOpen()) {
+    lastExternalDismissAt = Date.now();
+  }
   batch(() => {
     _drawerOpen.set(false);
     _previewItemId.set(null);

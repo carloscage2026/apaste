@@ -87,6 +87,7 @@ export {
   togglePinClip,
   togglePreview,
   updatePinboard,
+  wasRecentlyDismissedExternally,
 } from "./clipboard";
 
 export {

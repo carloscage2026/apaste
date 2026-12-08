@@ -7,6 +7,7 @@ import {
 } from "nsh/desktop";
 import type { Display, WindowRef } from "nsh/desktop";
 import { t } from "nsh/i18n";
+import { APasteEngine } from "apaste-native";
 import {
   CardStrip,
   DrawerHeader,
@@ -31,6 +32,9 @@ import {
 } from "./displayPlacement";
 
 export { DRAWER_HEIGHT };
+
+const OUTSIDE_CLICK_POLL_MS = 40;
+const ACTIVATE_FOLLOWUP_MS = 30;
 
 const DISMISS_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 6 6 18'/%3E%3Cpath d='m6 6 12 12'/%3E%3C/svg%3E";
@@ -59,6 +63,7 @@ export function DrawerWindow() {
   const windowRef = signal<WindowRef | undefined>(undefined);
   let searchInputRef: InputRef | undefined;
   const pinboardDialogOpen = signal(false);
+  let hadFocus = false;
 
   const targetPlacement = computed(() => {
     const all = displays();
@@ -76,6 +81,7 @@ export function DrawerWindow() {
   effect(() => {
     const win = windowRef();
     if (!isDrawerOpen()) {
+      hadFocus = false;
       pinboardDialogOpen.set(false);
       return;
     }
@@ -84,6 +90,84 @@ export function DrawerWindow() {
       origin: bounds.origin,
       size: bounds.size,
       animated: false,
+    });
+  });
+
+  effect(() => {
+    if (!isDrawerOpen()) {
+      hadFocus = false;
+      return;
+    }
+
+    let active = true;
+    let monitorStarted = false;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    const titleHint = t("app.name");
+
+    const focusDrawer = () => {
+      if (!active) {
+        return;
+      }
+      windowRef()?.focus();
+      if (typeof APasteEngine.activateDrawerWindow === "function") {
+        void APasteEngine.activateDrawerWindow(titleHint).catch(() => false);
+      }
+    };
+
+    focusDrawer();
+    const focusTimer = setTimeout(focusDrawer, ACTIVATE_FOLLOWUP_MS);
+
+    if (
+      typeof APasteEngine.startOutsideClickMonitor === "function" &&
+      typeof APasteEngine.drainOutsideClickDismiss === "function"
+    ) {
+      void APasteEngine.startOutsideClickMonitor()
+        .then((started) => {
+          if (!active) {
+            if (started && typeof APasteEngine.stopOutsideClickMonitor === "function") {
+              void APasteEngine.stopOutsideClickMonitor().catch(() => false);
+            }
+            return;
+          }
+          if (!started) {
+            return;
+          }
+          monitorStarted = true;
+          let polling = false;
+          pollTimer = setInterval(() => {
+            if (!active || polling || !isDrawerOpen()) {
+              return;
+            }
+            polling = true;
+            void Promise.resolve(APasteEngine.drainOutsideClickDismiss())
+              .then((dismissed) => {
+                if (active && dismissed && isDrawerOpen()) {
+                  closeDrawer("external");
+                }
+              })
+              .catch(() => {
+                // Ignore transient polling errors.
+              })
+              .finally(() => {
+                polling = false;
+              });
+          }, OUTSIDE_CLICK_POLL_MS);
+        })
+        .catch(() => false);
+    }
+
+    cleanup(() => {
+      active = false;
+      clearTimeout(focusTimer);
+      if (pollTimer !== undefined) {
+        clearInterval(pollTimer);
+      }
+      if (
+        monitorStarted &&
+        typeof APasteEngine.stopOutsideClickMonitor === "function"
+      ) {
+        void APasteEngine.stopOutsideClickMonitor().catch(() => false);
+      }
     });
   });
 
@@ -111,9 +195,16 @@ export function DrawerWindow() {
       kind="popup"
       title={t("app.name")}
       open={isDrawerOpen()}
-      onOpenChange={({ open }) => {
+      onOpenChange={({ open, reason }) => {
         if (!open) {
-          closeDrawer();
+          closeDrawer(reason === "blur" ? "external" : "internal");
+        }
+      }}
+      onFocusChange={({ focused }) => {
+        if (focused) {
+          hadFocus = true;
+        } else if (hadFocus && isDrawerOpen()) {
+          closeDrawer("external");
         }
       }}
       level="aboveDock"
@@ -121,6 +212,8 @@ export function DrawerWindow() {
       frame="none"
       backdrop="hud"
       transparent
+      activate
+      focusable
       closeOnBlur
       closeOnEscape={!isPreviewOpen() && !pinboardDialogOpen()}
       taskbar={false}

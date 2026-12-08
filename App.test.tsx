@@ -163,11 +163,17 @@ function createMockNativeModules(options: {
   initialDisplayMode?: "active_window" | "cursor" | "primary";
   /** JSON-serializable active display context returned by `APasteEngine.getActiveDisplayContext`. */
   activeDisplayContext?: Record<string, unknown>;
+  /** Whether the mock outside-click monitor reports itself as active. */
+  outsideClickMonitor?: boolean;
 }) {
   let initCalls = 0;
   let watcherStartCalls = 0;
   let foregroundCaptureCalls = 0;
   let activeDisplayCalls = 0;
+  let activateDrawerCalls = 0;
+  let outsideClickStartCalls = 0;
+  let outsideClickStopCalls = 0;
+  let outsideClickPending = false;
   let saveS3Calls = 0;
   let syncNowCalls = 0;
   let traySetCalls = 0;
@@ -340,6 +346,25 @@ function createMockNativeModules(options: {
     },
     "APasteEngine.drainNativeHotkeyEvents": () =>
       JSON.stringify(firedNativeIds.splice(0)),
+    "APasteEngine.activateDrawerWindow": async () => {
+      activateDrawerCalls += 1;
+      return true;
+    },
+    "APasteEngine.startOutsideClickMonitor": async () => {
+      outsideClickStartCalls += 1;
+      outsideClickPending = false;
+      return Boolean(options.outsideClickMonitor);
+    },
+    "APasteEngine.stopOutsideClickMonitor": async () => {
+      outsideClickStopCalls += 1;
+      outsideClickPending = false;
+      return Boolean(options.outsideClickMonitor);
+    },
+    "APasteEngine.drainOutsideClickDismiss": () => {
+      const wasPending = outsideClickPending;
+      outsideClickPending = false;
+      return wasPending;
+    },
   };
 
   if (options.includeS3Mocks !== false) {
@@ -397,6 +422,9 @@ function createMockNativeModules(options: {
       watcherStartCalls,
       foregroundCaptureCalls,
       activeDisplayCalls,
+      activateDrawerCalls,
+      outsideClickStartCalls,
+      outsideClickStopCalls,
       displayMode: settings.display_mode,
       saveS3Calls,
       s3Enabled: s3Cfg.enabled,
@@ -418,6 +446,10 @@ function createMockNativeModules(options: {
     /** Queues key events as the native capture hook reports them to the recorder. */
     queueCapturedKeys: (...events: unknown[]) => {
       capturedKeyEvents.push(...events);
+    },
+    /** Simulates a mouse click outside aPaste's windows reported by the native monitor. */
+    triggerOutsideClick: () => {
+      outsideClickPending = true;
     },
     modules: {
       "apaste-native": apasteNative,
@@ -1106,6 +1138,53 @@ describe("aPaste integrated App shell", () => {
     await app.waitUntil(() => mock.getState().displayMode === "primary");
     expect(app.accessibility("id:settings-display-primary")?.selected).toBe(
       true,
+    );
+  });
+
+  test("activates drawer on open, dismisses on outside click, and restarts monitor on reopen", async () => {
+    const mock = createMockNativeModules({
+      platform: "windows",
+      clips: makeSampleClips(),
+      outsideClickMonitor: true,
+    });
+
+    const app = await open("./App.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 800,
+      locale: "en-US",
+      modules: mock.modules,
+    });
+
+    await app.waitUntil(
+      () =>
+        mock.getState().initCalls === 1 &&
+        mock.getState().latestTrayOptions !== null,
+    );
+
+    // Open drawer -> activates drawer window and starts outside-click monitor
+    await app.reopen();
+    await app.waitUntil(
+      () =>
+        app.windowIds().includes("drawer") &&
+        mock.getState().activateDrawerCalls >= 1 &&
+        mock.getState().outsideClickStartCalls === 1,
+    );
+
+    // Simulate clicking outside aPaste -> drawer closes and monitor stops cleanly
+    mock.triggerOutsideClick();
+    await app.waitUntil(
+      () =>
+        !app.windowIds().includes("drawer") &&
+        mock.getState().outsideClickStopCalls >= 1,
+    );
+
+    // Reopening the drawer starts the outside-click monitor again
+    await app.reopen();
+    await app.waitUntil(
+      () =>
+        app.windowIds().includes("drawer") &&
+        mock.getState().outsideClickStartCalls === 2,
     );
   });
 });

@@ -84,6 +84,12 @@ pub trait HotkeyHookHandle: Send + Sync {
     fn stop(&self);
 }
 
+/// Handle controlling a running OS-level outside-click dismiss monitor.
+pub trait OutsideClickHandle: Send + Sync {
+    /// Stops the outside-click monitor and joins its background thread.
+    fn stop(&self);
+}
+
 /// Abstraction implemented by each OS backend (`windows`, `macos`, `linux`).
 pub trait PlatformBackend: Send + Sync {
     /// Returns current Accessibility / Direct Paste capability status.
@@ -127,6 +133,20 @@ pub trait PlatformBackend: Send + Sync {
     /// The hook reads its bindings from `crate::hotkey::SLOTS`. Returns `Ok(None)` when the
     /// current platform has no such hook.
     fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError>;
+
+    /// Attempts to bring this process's visible drawer window to the foreground and give it
+    /// keyboard focus (bypassing Windows Foreground Lock when opened from a background trigger).
+    fn activate_own_window(&self, title_hint: Option<&str>) -> bool;
+
+    /// Starts an OS-level outside-click monitor while the drawer is open.
+    ///
+    /// When the user clicks outside any window owned by this process, `on_outside_click` is
+    /// invoked without swallowing the click. Returns `Ok(None)` on platforms that rely on
+    /// native window blur alone.
+    fn start_outside_click_monitor(
+        &self,
+        on_outside_click: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Box<dyn OutsideClickHandle>>, PlatformError>;
 }
 
 /// Instantiates the platform backend for the current target OS.
@@ -469,6 +489,17 @@ impl PlatformBackend for FallbackBackend {
     }
 
     fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError> {
+        Ok(None)
+    }
+
+    fn activate_own_window(&self, _title_hint: Option<&str>) -> bool {
+        false
+    }
+
+    fn start_outside_click_monitor(
+        &self,
+        _on_outside_click: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Box<dyn OutsideClickHandle>>, PlatformError> {
         Ok(None)
     }
 }

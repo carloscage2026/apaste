@@ -50,14 +50,17 @@ use windows::{
             },
             Shell::{DROPFILES, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+                BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                DispatchMessageW, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
+                GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW,
                 GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, IsWindow,
-                KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
-                PostMessageW, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
-                SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASS_STYLES, WNDCLASSW,
+                IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+                MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+                RegisterClassW, SetForegroundWindow, SetWindowsHookExW, TranslateMessage,
+                UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WINDOWS_HOOK_ID, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+                WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+                WM_XBUTTONDOWN, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOPMOST, WindowFromPoint,
             },
         },
     },
@@ -72,8 +75,8 @@ use crate::{
     },
     platform::{
         CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, HotkeyHookHandle,
-        PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle, dib_to_png,
-        extract_cf_html,
+        OutsideClickHandle, PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
+        dib_to_png, extract_cf_html,
         keycodes::{
             RawModifierState, WinSwallowState, build_captured_modifiers, capture_decision,
             code_to_fallback_key, windows_vk_to_code,
@@ -83,8 +86,11 @@ use crate::{
 };
 
 type ShortcutEventCallback = Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>;
+type OutsideClickCallback = Arc<dyn Fn() + Send + Sync>;
 
 static WINDOWS_CAPTURE_CALLBACK: OnceLock<Mutex<Option<ShortcutEventCallback>>> = OnceLock::new();
+static WINDOWS_OUTSIDE_CLICK_CALLBACK: OnceLock<Mutex<Option<OutsideClickCallback>>> =
+    OnceLock::new();
 
 /// Win keys whose key-down the capture hook swallowed and that are still held
 /// (see [`WinSwallowState`]). Only the capture hook thread reads it while the hook runs; it is
@@ -93,6 +99,10 @@ static CAPTURE_WIN_SWALLOWED: AtomicU8 = AtomicU8::new(0);
 
 fn capture_callback_slot() -> &'static Mutex<Option<ShortcutEventCallback>> {
     WINDOWS_CAPTURE_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+fn outside_click_callback_slot() -> &'static Mutex<Option<OutsideClickCallback>> {
+    WINDOWS_OUTSIDE_CLICK_CALLBACK.get_or_init(|| Mutex::new(None))
 }
 
 /// A dedicated thread that owns one `WH_KEYBOARD_LL` hook and its message loop.
@@ -109,8 +119,12 @@ struct LlHookThread {
 type LlHookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
 impl LlHookThread {
-    /// Installs `proc` on a new thread. Returns `Ok(None)` when Windows refuses the hook.
-    fn spawn(name: &str, proc: LlHookProc) -> Result<Option<Self>, PlatformError> {
+    /// Installs `proc` for `hook_id` on a new thread. Returns `Ok(None)` when Windows refuses the hook.
+    fn spawn(
+        name: &str,
+        hook_id: WINDOWS_HOOK_ID,
+        proc: LlHookProc,
+    ) -> Result<Option<Self>, PlatformError> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let tid = Arc::new(AtomicU32::new(0));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
@@ -128,7 +142,7 @@ impl LlHookThread {
                 tid_clone.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
 
                 let hook = match unsafe {
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), HINSTANCE::default(), 0)
+                    SetWindowsHookExW(hook_id, Some(proc), HINSTANCE::default(), 0)
                 } {
                     Ok(h) => h,
                     Err(_) => {
@@ -217,6 +231,61 @@ impl HotkeyHookHandle for WindowsHotkeyHook {
     fn stop(&self) {
         self.thread.stop();
     }
+}
+
+struct WindowsOutsideClickMonitor {
+    thread: LlHookThread,
+}
+
+impl OutsideClickHandle for WindowsOutsideClickMonitor {
+    fn stop(&self) {
+        if let Ok(mut guard) = outside_click_callback_slot().lock() {
+            *guard = None;
+        }
+        self.thread.stop();
+    }
+}
+
+impl Drop for WindowsOutsideClickMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Low-level mouse hook active ONLY while the drawer is open.
+///
+/// Never swallows any mouse event; on mouse button down outside any window owned by this process,
+/// invokes the registered callback so the drawer dismisses even when Windows UIPI or Foreground
+/// Lock prevented the drawer from taking OS focus.
+unsafe extern "system" fn outside_click_mouse_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code == HC_ACTION as i32 {
+        let msg = w_param.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            let info = unsafe { &*(l_param.0 as *const MSLLHOOKSTRUCT) };
+            let hwnd = unsafe { WindowFromPoint(info.pt) };
+            let mut target_pid: u32 = 0;
+            if !hwnd.is_invalid() {
+                let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut target_pid)) };
+            }
+            if target_pid != unsafe { GetCurrentProcessId() } {
+                let callback = outside_click_callback_slot()
+                    .try_lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Some(cb) = callback {
+                    cb();
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) }
 }
 
 fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
@@ -748,7 +817,11 @@ impl PlatformBackend for WindowsBackend {
         // A new session starts with no Win key held back by an earlier one.
         CAPTURE_WIN_SWALLOWED.store(0, Ordering::SeqCst);
 
-        let thread = match LlHookThread::spawn("apaste-win32-shortcut-capture", ll_keyboard_proc) {
+        let thread = match LlHookThread::spawn(
+            "apaste-win32-shortcut-capture",
+            WH_KEYBOARD_LL,
+            ll_keyboard_proc,
+        ) {
             Ok(Some(thread)) => thread,
             failed => {
                 if let Ok(mut guard) = capture_callback_slot().lock() {
@@ -761,8 +834,41 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError> {
-        let hook = LlHookThread::spawn("apaste-win32-hotkey-hook", hotkey_hook_proc)?;
+        let hook =
+            LlHookThread::spawn("apaste-win32-hotkey-hook", WH_KEYBOARD_LL, hotkey_hook_proc)?;
         Ok(hook.map(|thread| Box::new(WindowsHotkeyHook { thread }) as Box<dyn HotkeyHookHandle>))
+    }
+
+    fn activate_own_window(&self, title_hint: Option<&str>) -> bool {
+        let Some(hwnd) = find_own_drawer_window(title_hint) else {
+            return false;
+        };
+        restore_foreground_window(hwnd);
+        let _ = unsafe { BringWindowToTop(hwnd) };
+        true
+    }
+
+    fn start_outside_click_monitor(
+        &self,
+        on_outside_click: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Box<dyn OutsideClickHandle>>, PlatformError> {
+        if let Ok(mut guard) = outside_click_callback_slot().lock() {
+            *guard = Some(on_outside_click);
+        }
+        let thread = match LlHookThread::spawn(
+            "apaste-win32-outside-click",
+            WH_MOUSE_LL,
+            outside_click_mouse_proc,
+        ) {
+            Ok(Some(thread)) => thread,
+            failed => {
+                if let Ok(mut guard) = outside_click_callback_slot().lock() {
+                    *guard = None;
+                }
+                return failed.map(|_| None);
+            }
+        };
+        Ok(Some(Box::new(WindowsOutsideClickMonitor { thread })))
     }
 }
 
@@ -1032,6 +1138,76 @@ fn restore_foreground_window(target: HWND) {
     if attached_fg {
         let _ = unsafe { AttachThreadInput(current_tid, fg_tid, false) };
     }
+}
+
+struct OwnWindowSearch {
+    own_pid: u32,
+    title_hint: Option<String>,
+    best_match: Option<HWND>,
+    fallback_topmost: Option<HWND>,
+    fallback_any: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_own_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = unsafe { &mut *(lparam.0 as *mut OwnWindowSearch) };
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+
+    let mut pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != search.own_pid {
+        return BOOL(1);
+    }
+
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        return BOOL(1);
+    }
+
+    if let Some(expected_title) = search.title_hint.as_deref() {
+        let mut title_buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+            if title == expected_title {
+                search.best_match = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+    }
+
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOPMOST.0) != 0 && search.fallback_topmost.is_none() {
+        search.fallback_topmost = Some(hwnd);
+    }
+    if search.fallback_any.is_none() {
+        search.fallback_any = Some(hwnd);
+    }
+
+    BOOL(1)
+}
+
+fn find_own_drawer_window(title_hint: Option<&str>) -> Option<HWND> {
+    let mut search = OwnWindowSearch {
+        own_pid: unsafe { GetCurrentProcessId() },
+        title_hint: title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        best_match: None,
+        fallback_topmost: None,
+        fallback_any: None,
+    };
+    let ptr = (&raw mut search) as isize;
+    let _ = unsafe { EnumWindows(Some(enum_own_windows_proc), LPARAM(ptr)) };
+    search
+        .best_match
+        .or(search.fallback_topmost)
+        .or(search.fallback_any)
 }
 
 fn release_held_modifiers() {

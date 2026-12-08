@@ -35,8 +35,9 @@ use crate::{
         PasteStackState, QueryParams, QueryResult, SaveS3ConfigInput, SyncStatus,
     },
     platform::{
-        CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, PlatformBackend,
-        ShortcutCaptureHandle, WatcherHandle, create_backend, should_skip_snapshot,
+        CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, OutsideClickHandle,
+        PlatformBackend, ShortcutCaptureHandle, WatcherHandle, create_backend,
+        should_skip_snapshot,
     },
     stack::PasteStack,
     sync::credentials::{CredentialStore, ENCRYPTION_PASSPHRASE, SECRET_ACCESS_KEY},
@@ -46,6 +47,7 @@ const APP_DATA_ID: &str = "dev.apaste.app";
 
 static GLOBAL_ENGINE: OnceLock<RwLock<Option<Arc<EngineState>>>> = OnceLock::new();
 static GLOBAL_REVISION: AtomicU64 = AtomicU64::new(1);
+static OUTSIDE_CLICK_DISMISSED: AtomicBool = AtomicBool::new(false);
 
 /// Exports native modules and components to TSX under `"apaste-native"`.
 #[native_module("apaste-native")]
@@ -110,6 +112,7 @@ pub struct EngineState {
     publish_global_revision: bool,
     watcher: Mutex<Option<WatcherRuntime>>,
     shortcut_capture: Mutex<Option<ShortcutCaptureRuntime>>,
+    outside_click_monitor: Mutex<Option<Box<dyn OutsideClickHandle>>>,
     credentials: CredentialStore,
     sync_in_progress: AtomicBool,
     sync_status: Mutex<SyncStatus>,
@@ -161,6 +164,7 @@ impl EngineState {
             publish_global_revision,
             watcher: Mutex::new(None),
             shortcut_capture: Mutex::new(None),
+            outside_click_monitor: Mutex::new(None),
             credentials,
             sync_in_progress: AtomicBool::new(false),
             sync_status: Mutex::new(initial_sync_status),
@@ -1559,6 +1563,75 @@ impl APasteEngine {
     pub fn drain_native_hotkey_events() -> String {
         serde_json::to_string(&hotkey::drain_fired_ids_global()).unwrap_or_else(|_| "[]".to_owned())
     }
+
+    /// Attempts to bring this process's visible drawer window to the foreground and give it
+    /// keyboard focus (needed on Windows when opened from a background hotkey or tray trigger).
+    pub async fn activate_drawer_window(title_hint: Option<String>) -> Result<bool, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            Ok(state.backend.activate_own_window(title_hint.as_deref()))
+        })
+        .await
+    }
+
+    /// Starts the OS-level outside-click monitor while the drawer is open.
+    ///
+    /// Returns `true` when an OS monitor is active, or `false` when the platform relies on
+    /// native window blur alone.
+    pub async fn start_outside_click_monitor() -> Result<bool, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let mut guard = state
+                .outside_click_monitor
+                .lock()
+                .map_err(|_| "outside click monitor lock poisoned".to_owned())?;
+            if let Some(prev) = guard.take() {
+                prev.stop();
+            }
+            OUTSIDE_CLICK_DISMISSED.store(false, Ordering::SeqCst);
+
+            let on_outside_click: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+                OUTSIDE_CLICK_DISMISSED.store(true, Ordering::SeqCst);
+            });
+            match state
+                .backend
+                .start_outside_click_monitor(on_outside_click)
+                .map_err(|e| e.to_string())?
+            {
+                Some(handle) => {
+                    *guard = Some(handle);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+        .await
+    }
+
+    /// Stops any active OS-level outside-click monitor and clears its pending flag.
+    pub async fn stop_outside_click_monitor() -> Result<bool, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let mut guard = state
+                .outside_click_monitor
+                .lock()
+                .map_err(|_| "outside click monitor lock poisoned".to_owned())?;
+            OUTSIDE_CLICK_DISMISSED.store(false, Ordering::SeqCst);
+            if let Some(handle) = guard.take() {
+                handle.stop();
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+        .await
+    }
+
+    /// Returns `true` if a mouse click outside aPaste's windows occurred since the last check,
+    /// clearing the flag atomically. Lock-free and safe to poll while the drawer is open.
+    pub fn drain_outside_click_dismiss() -> bool {
+        OUTSIDE_CLICK_DISMISSED.swap(false, Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
@@ -1831,5 +1904,15 @@ mod tests {
                 .unwrap();
         assert!(!registered, "only Windows has a hotkey hook");
         assert_eq!(APasteEngine::drain_native_hotkey_events(), "[]");
+    }
+
+    #[test]
+    fn outside_click_dismiss_flag_drains_once_atomically() {
+        OUTSIDE_CLICK_DISMISSED.store(false, Ordering::SeqCst);
+        assert!(!APasteEngine::drain_outside_click_dismiss());
+
+        OUTSIDE_CLICK_DISMISSED.store(true, Ordering::SeqCst);
+        assert!(APasteEngine::drain_outside_click_dismiss());
+        assert!(!APasteEngine::drain_outside_click_dismiss());
     }
 }
