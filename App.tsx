@@ -21,12 +21,16 @@ import {
   openSettings,
   pasteNextFromStack,
   pasteStackCount,
+  registerNativeHotkey,
   s3Config,
   setShortcutRegistrationStatus,
+  stopNativeHotkeys,
   syncIfRevisionChanged,
   togglePasteStack,
   triggerSyncNow,
+  unregisterNativeHotkey,
 } from "./src/store";
+import type { NativeHotkeyId } from "./src/store";
 import { DrawerWindow } from "./src/windows/DrawerWindow";
 import { SettingsWindow } from "./src/windows/SettingsWindow";
 
@@ -185,7 +189,7 @@ export function App() {
 
     const registerReactiveShortcut = (
       getShortcut: () => string,
-      field: "hotkey" | "stack_hotkey",
+      field: NativeHotkeyId,
       onTrigger: () => void,
     ) => {
       effect(() => {
@@ -199,28 +203,47 @@ export function App() {
 
         let active = true;
         let registered = false;
+        let nativeRegistered = false;
 
-        void GlobalShortcut.register(shortcut, onTrigger)
-          .then((ok) => {
-            if (!active) {
-              if (ok) {
-                GlobalShortcut.unregister(shortcut);
-              }
-              return;
+        void (async () => {
+          let ok = false;
+          try {
+            ok = await GlobalShortcut.register(shortcut, onTrigger);
+          } catch {
+            ok = false;
+          }
+          if (!active) {
+            if (ok) {
+              GlobalShortcut.unregister(shortcut);
             }
-            registered = ok;
-            setShortcutRegistrationStatus(field, ok);
-          })
-          .catch(() => {
-            if (active) {
-              setShortcutRegistrationStatus(field, false);
+            return;
+          }
+          if (ok) {
+            registered = true;
+            setShortcutRegistrationStatus(field, true);
+            return;
+          }
+
+          // The OS refused the combination. Windows keeps Win+V for its Clipboard History, so
+          // serve Windows-key combinations with the native keyboard hook when the engine can.
+          const native = await registerNativeHotkey(field, shortcut, onTrigger);
+          if (!active) {
+            if (native) {
+              void unregisterNativeHotkey(field, shortcut);
             }
-          });
+            return;
+          }
+          nativeRegistered = native;
+          setShortcutRegistrationStatus(field, native);
+        })();
 
         cleanup(() => {
           active = false;
           if (registered) {
             GlobalShortcut.unregister(shortcut);
+          }
+          if (nativeRegistered) {
+            void unregisterNativeHotkey(field, shortcut);
           }
         });
       });
@@ -261,6 +284,7 @@ export function App() {
     const unsubQuit = Application.on("quit", () =>
       Promise.all([
         APasteEngine.stopShortcutCapture().catch(() => undefined),
+        stopNativeHotkeys(),
         APasteEngine.stopWatcher().catch(() => undefined),
       ]).then(() => undefined),
     );

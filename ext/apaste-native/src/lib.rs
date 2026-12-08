@@ -2,6 +2,7 @@
 
 mod classifier;
 mod db;
+mod hotkey;
 mod media;
 mod model;
 mod platform;
@@ -1516,6 +1517,37 @@ impl APasteEngine {
         })
         .await
     }
+
+    /// Registers a global hotkey served by a native low-level keyboard hook, for Windows-key
+    /// combinations such as `win+v` that the system shell reserves and `GlobalShortcut` is refused.
+    ///
+    /// `id` names the binding (`"hotkey"` or `"stack_hotkey"`); registering an id again replaces its
+    /// shortcut. Returns `false` when the shortcut cannot be served: it has no Windows key, it is
+    /// taken by another id, or the platform has no such hook (everything but Windows).
+    pub async fn register_native_hotkey(id: String, shortcut: String) -> Result<bool, String> {
+        run_blocking(move || hotkey::register_global(&id, &shortcut)).await
+    }
+
+    /// Removes the native hotkey `id`, but only while it still holds `shortcut`, so a late call for
+    /// an old shortcut cannot remove its replacement. The hook stops with the last binding.
+    /// Returns whether a binding was removed.
+    pub async fn unregister_native_hotkey(id: String, shortcut: String) -> Result<bool, String> {
+        run_blocking(move || hotkey::unregister_global(&id, &shortcut)).await
+    }
+
+    /// Removes every native hotkey and stops the hook. Returns whether anything was active.
+    pub async fn stop_native_hotkeys() -> Result<bool, String> {
+        run_blocking(hotkey::stop_all_global).await
+    }
+
+    /// Returns the ids of native hotkeys pressed since the last call as a JSON array such as
+    /// `["hotkey"]`, each id at most once.
+    ///
+    /// Only reads in-memory flags and never waits, so it is cheap to poll every few tens of
+    /// milliseconds.
+    pub fn drain_native_hotkey_events() -> String {
+        serde_json::to_string(&hotkey::drain_fired_ids_global()).unwrap_or_else(|_| "[]".to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -1756,5 +1788,37 @@ mod tests {
 
         // Clean shutdown of any state before tempdir drops
         let _ = APasteEngine::stop_watcher().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_hotkeys_refuse_unservable_shortcuts_and_stop_is_idempotent() {
+        // Only shortcuts without the Windows key, or invalid ones, are used here: they are refused
+        // before any hook starts, so no host installs a real keyboard hook during tests.
+        for shortcut in ["alt+shift+v", "ctrl+shift+s", "not a shortcut", ""] {
+            let registered =
+                APasteEngine::register_native_hotkey("hotkey".to_owned(), shortcut.to_owned())
+                    .await
+                    .unwrap();
+            assert!(!registered, "{shortcut:?} must be left to GlobalShortcut");
+        }
+        let removed =
+            APasteEngine::unregister_native_hotkey("hotkey".to_owned(), "alt+shift+v".to_owned())
+                .await
+                .unwrap();
+        assert!(!removed, "nothing was registered");
+        assert_eq!(APasteEngine::drain_native_hotkey_events(), "[]");
+        assert!(!APasteEngine::stop_native_hotkeys().await.unwrap());
+        assert!(!APasteEngine::stop_native_hotkeys().await.unwrap());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn win_hotkeys_are_unsupported_without_a_platform_hook() {
+        let registered =
+            APasteEngine::register_native_hotkey("hotkey".to_owned(), "win+v".to_owned())
+                .await
+                .unwrap();
+        assert!(!registered, "only Windows has a hotkey hook");
+        assert_eq!(APasteEngine::drain_native_hotkey_events(), "[]");
     }
 }

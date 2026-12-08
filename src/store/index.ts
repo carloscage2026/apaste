@@ -119,6 +119,13 @@ export {
   updateState,
 } from "./settings";
 
+export type { NativeHotkeyId } from "./nativeHotkeys";
+export {
+  registerNativeHotkey,
+  stopNativeHotkeys,
+  unregisterNativeHotkey,
+} from "./nativeHotkeys";
+
 export {
   clearS3TestResult,
   isSyncingS3,

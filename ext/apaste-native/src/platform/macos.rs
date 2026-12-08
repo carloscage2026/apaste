@@ -27,7 +27,7 @@ use crate::{
     model::{PasteResult, PermissionStatus},
     platform::{
         CapturedKeyEvent, CapturedKeyModifiers, ClipboardSnapshot, ClipboardWritePayload,
-        PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
+        HotkeyHookHandle, PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
         keycodes::{code_to_fallback_key, macos_keycode_to_code},
     },
 };
@@ -593,6 +593,12 @@ impl PlatformBackend for MacOsBackend {
                 Ok(None)
             }
         }
+    }
+
+    fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError> {
+        // `GlobalShortcut` already claims every combination macOS lets an app claim, and the
+        // shell reserves no Cmd combination that needs a hook. Nothing to fall back to.
+        Ok(None)
     }
 }
 

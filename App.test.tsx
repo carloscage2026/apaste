@@ -124,12 +124,41 @@ function getTrayMenuItems(
   return (menu ?? []).filter(isTrayMenuItem);
 }
 
+/** A key transition as the native capture hook reports it (`CapturedNativeKeyEvent`). */
+function nativeKeyEvent(
+  kind: "keyDown" | "keyUp",
+  code: string,
+  key: string,
+  winHeld: boolean,
+) {
+  return {
+    kind,
+    code,
+    key,
+    repeat: false,
+    modifiers: {
+      control: false,
+      alt: false,
+      shift: false,
+      platform: winHeld,
+      altGraph: false,
+    },
+  };
+}
+
 function createMockNativeModules(options: {
   platform: "macos" | "windows" | "linux";
   clips: MockClip[];
   s3Enabled?: boolean;
   includeS3Mocks?: boolean;
   rejectShortcuts?: Set<string>;
+  /** Overrides the saved drawer / Paste Stack shortcuts the app starts with. */
+  initialHotkey?: string;
+  initialStackHotkey?: string;
+  /** Whether the native hotkey hook accepts registrations (it refuses all by default). */
+  acceptNativeHotkeys?: boolean;
+  /** Whether the native key-capture hook is available to the shortcut recorder. */
+  nativeCapture?: boolean;
 }) {
   let initCalls = 0;
   let watcherStartCalls = 0;
@@ -140,8 +169,12 @@ function createMockNativeModules(options: {
   let stackEnabled = false;
 
   const settings = {
-    hotkey: options.platform === "macos" ? "Cmd+Shift+V" : "Alt+Shift+V",
-    stack_hotkey: options.platform === "macos" ? "Cmd+Shift+S" : "Ctrl+Shift+S",
+    hotkey:
+      options.initialHotkey ??
+      (options.platform === "macos" ? "Cmd+Shift+V" : "Alt+Shift+V"),
+    stack_hotkey:
+      options.initialStackHotkey ??
+      (options.platform === "macos" ? "Cmd+Shift+S" : "Ctrl+Shift+S"),
     direct_paste: true,
     plain_text_default: false,
     retention_days: 30,
@@ -186,6 +219,16 @@ function createMockNativeModules(options: {
 
   const registeredShortcuts = new Map<string, () => void>();
   const unregisteredShortcuts: string[] = [];
+
+  // Native hotkey hook: id -> shortcut it currently serves, every call it received, and the ids
+  // of presses waiting to be drained (what the Windows hook raises when a hotkey fires).
+  const nativeHotkeys = new Map<string, string>();
+  const nativeRegisterCalls: Array<{ id: string; shortcut: string }> = [];
+  const nativeUnregisterCalls: Array<{ id: string; shortcut: string }> = [];
+  let nativeStopCalls = 0;
+  const firedNativeIds: string[] = [];
+  // Key events the native capture hook reports to the shortcut recorder while recording.
+  const capturedKeyEvents: unknown[] = [];
 
   const apasteNative: Record<string, MockModuleValue> = {
     "APasteEngine.getRevision": 1,
@@ -250,9 +293,38 @@ function createMockNativeModules(options: {
         accessibility_granted: options.platform === "windows",
         direct_paste_supported: options.platform === "windows",
       }),
-    "APasteEngine.startShortcutCapture": async () => false,
+    "APasteEngine.startShortcutCapture": async () =>
+      Boolean(options.nativeCapture),
     "APasteEngine.stopShortcutCapture": async () => undefined,
-    "APasteEngine.drainShortcutCaptureEvents": async () => "[]",
+    "APasteEngine.drainShortcutCaptureEvents": async () =>
+      JSON.stringify(capturedKeyEvents.splice(0)),
+    "APasteEngine.registerNativeHotkey": async (id: string, shortcut: string) => {
+      nativeRegisterCalls.push({ id, shortcut });
+      if (!options.acceptNativeHotkeys) {
+        return false;
+      }
+      nativeHotkeys.set(id, shortcut);
+      return true;
+    },
+    "APasteEngine.unregisterNativeHotkey": async (
+      id: string,
+      shortcut: string,
+    ) => {
+      nativeUnregisterCalls.push({ id, shortcut });
+      if (nativeHotkeys.get(id) !== shortcut) {
+        return false;
+      }
+      nativeHotkeys.delete(id);
+      return true;
+    },
+    "APasteEngine.stopNativeHotkeys": async () => {
+      nativeStopCalls += 1;
+      const wasActive = nativeHotkeys.size > 0;
+      nativeHotkeys.clear();
+      return wasActive;
+    },
+    "APasteEngine.drainNativeHotkeyEvents": () =>
+      JSON.stringify(firedNativeIds.splice(0)),
   };
 
   if (options.includeS3Mocks !== false) {
@@ -317,7 +389,19 @@ function createMockNativeModules(options: {
       latestTrayOptions,
       registeredShortcuts,
       unregisteredShortcuts,
+      nativeHotkeys,
+      nativeRegisterCalls,
+      nativeUnregisterCalls,
+      nativeStopCalls,
     }),
+    /** Simulates the user pressing a hotkey that the native hook serves. */
+    fireNative: (id: string) => {
+      firedNativeIds.push(id);
+    },
+    /** Queues key events as the native capture hook reports them to the recorder. */
+    queueCapturedKeys: (...events: unknown[]) => {
+      capturedKeyEvents.push(...events);
+    },
     modules: {
       "apaste-native": apasteNative,
       "nsh/desktop": {
@@ -700,6 +784,224 @@ describe("aPaste integrated App shell", () => {
         mock.getState().unregisteredShortcuts.includes("Alt+Shift+V") &&
         mock.getState().registeredShortcuts.has("ctrl+alt+v") &&
         mock.getState().registeredShortcuts.has("Ctrl+Shift+S"),
+    );
+  });
+
+  test("serves Win+V through the native hotkey hook when GlobalShortcut refuses it, and opens the drawer when it fires (windows)", async () => {
+    const mock = createMockNativeModules({
+      platform: "windows",
+      clips: makeSampleClips(),
+      initialHotkey: "win+v",
+      rejectShortcuts: new Set(["win+v"]),
+      acceptNativeHotkeys: true,
+    });
+
+    const app = await open("./App.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 800,
+      locale: "en-US",
+      modules: mock.modules,
+    });
+
+    // GlobalShortcut is tried first and refused. The hook then serves Win+V, while the Paste
+    // Stack shortcut, which GlobalShortcut accepts, never reaches the hook.
+    await app.waitUntil(() => {
+      const s = mock.getState();
+      return (
+        s.initCalls === 1 &&
+        s.nativeHotkeys.get("hotkey") === "win+v" &&
+        s.registeredShortcuts.has("Ctrl+Shift+S")
+      );
+    });
+    expect(mock.getState().registeredShortcuts.has("win+v")).toBe(false);
+    expect(mock.getState().nativeRegisterCalls).toEqual([
+      { id: "hotkey", shortcut: "win+v" },
+    ]);
+
+    // Nothing opens until the hook reports a press of Win+V.
+    expect(app.windowIds()).not.toContain("drawer");
+    mock.fireNative("hotkey");
+    await app.waitUntil(() => app.windowIds().includes("drawer"));
+
+    // Settings shows no "occupied" error for a shortcut the hook serves.
+    await app.press("id:drawer-settings-btn");
+    await app.waitUntil(() => app.windowIds().includes("settings"));
+    await app.waitFor("id:settings-hotkey-recorder");
+    expect(app.texts()).not.toContain(
+      "Shortcut could not be registered — it may be in use by another app",
+    );
+  });
+
+  test("serves the Paste Stack hotkey through the native hook and toggles Paste Stack (windows)", async () => {
+    const mock = createMockNativeModules({
+      platform: "windows",
+      clips: makeSampleClips(),
+      initialHotkey: "win+v",
+      initialStackHotkey: "ctrl+win+s",
+      rejectShortcuts: new Set(["win+v", "ctrl+win+s"]),
+      acceptNativeHotkeys: true,
+    });
+
+    const app = await open("./App.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 800,
+      locale: "en-US",
+      modules: mock.modules,
+    });
+
+    await app.waitUntil(() => {
+      const s = mock.getState();
+      return (
+        s.nativeHotkeys.get("hotkey") === "win+v" &&
+        s.nativeHotkeys.get("stack_hotkey") === "ctrl+win+s"
+      );
+    });
+    expect(mock.getState().stackEnabled).toBe(false);
+
+    mock.fireNative("stack_hotkey");
+    await app.waitUntil(() => mock.getState().stackEnabled);
+    expect(app.windowIds()).not.toContain("drawer");
+  });
+
+  test("reports Win+V as occupied when both GlobalShortcut and the native hook refuse it (windows)", async () => {
+    const mock = createMockNativeModules({
+      platform: "windows",
+      clips: makeSampleClips(),
+      initialHotkey: "win+v",
+      rejectShortcuts: new Set(["win+v"]),
+    });
+
+    const app = await open("./App.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 800,
+      locale: "en-US",
+      modules: mock.modules,
+    });
+
+    await app.waitUntil(
+      () => mock.getState().nativeRegisterCalls.length === 1,
+    );
+    expect(mock.getState().nativeRegisterCalls[0]).toEqual({
+      id: "hotkey",
+      shortcut: "win+v",
+    });
+
+    await app.reopen();
+    await app.waitUntil(() => app.windowIds().includes("drawer"));
+    await app.press("id:drawer-settings-btn");
+    await app.waitUntil(() => app.windowIds().includes("settings"));
+    await app.waitFor("id:settings-hotkey-recorder-error");
+    expect(app.texts()).toContain(
+      "Shortcut could not be registered — it may be in use by another app",
+    );
+    expect(mock.getState().nativeHotkeys.size).toBe(0);
+  });
+
+  test("pauses the native hotkey while recording and restores it when recording stops (windows)", async () => {
+    const mock = createMockNativeModules({
+      platform: "windows",
+      clips: makeSampleClips(),
+      initialHotkey: "win+v",
+      rejectShortcuts: new Set(["win+v"]),
+      acceptNativeHotkeys: true,
+    });
+
+    const app = await open("./App.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 800,
+      locale: "en-US",
+      modules: mock.modules,
+    });
+
+    await app.waitUntil(
+      () => mock.getState().nativeHotkeys.get("hotkey") === "win+v",
+    );
+
+    await app.reopen();
+    await app.waitUntil(() => app.windowIds().includes("drawer"));
+    await app.press("id:drawer-settings-btn");
+    await app.waitUntil(() => app.windowIds().includes("settings"));
+    await app.waitFor("id:settings-hotkey-recorder");
+
+    // Recording pauses every registration, so the hook is released too.
+    await app.press("id:settings-hotkey-recorder");
+    await app.waitUntil(() => !mock.getState().nativeHotkeys.has("hotkey"));
+    expect(mock.getState().nativeUnregisterCalls).toContainEqual({
+      id: "hotkey",
+      shortcut: "win+v",
+    });
+
+    // Switching tab ends the recording without a new shortcut: the hook serves Win+V again.
+    await app.press("id:settings-tabs-tab-privacy");
+    await app.waitUntil(
+      () => mock.getState().nativeHotkeys.get("hotkey") === "win+v",
+    );
+
+    // The recording left the hook serving exactly the shortcut it served before.
+    expect(mock.getState().nativeHotkeys.size).toBe(1);
+  });
+
+  test("records Win+V from native capture events and serves it through the native hook (windows)", async () => {
+    // The capture hook reports the Win key press with the platform modifier set, then V with it
+    // still set. GlobalShortcut refuses the combination, as the Windows shell holds Win+V.
+    const mock = createMockNativeModules({
+      platform: "windows",
+      clips: makeSampleClips(),
+      rejectShortcuts: new Set(["win+v"]),
+      acceptNativeHotkeys: true,
+      nativeCapture: true,
+    });
+
+    const app = await open("./App.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 800,
+      locale: "en-US",
+      modules: mock.modules,
+    });
+
+    await app.waitUntil(() =>
+      mock.getState().registeredShortcuts.has("Alt+Shift+V"),
+    );
+    expect(mock.getState().nativeRegisterCalls).toEqual([]);
+
+    await app.reopen();
+    await app.waitUntil(() => app.windowIds().includes("drawer"));
+    await app.press("id:drawer-settings-btn");
+    await app.waitUntil(() => app.windowIds().includes("settings"));
+    await app.waitFor("id:settings-hotkey-recorder");
+
+    await app.press("id:settings-hotkey-recorder");
+    await app.waitUntil(
+      () => !mock.getState().registeredShortcuts.has("Alt+Shift+V"),
+    );
+
+    mock.queueCapturedKeys(
+      nativeKeyEvent("keyDown", "MetaLeft", "Meta", true),
+      nativeKeyEvent("keyDown", "KeyV", "v", true),
+      nativeKeyEvent("keyUp", "KeyV", "v", true),
+      nativeKeyEvent("keyUp", "MetaLeft", "Meta", false),
+    );
+
+    // The recorder accepts Win+V, GlobalShortcut refuses it, and the native hook takes over.
+    await app.waitUntil(
+      () => mock.getState().nativeHotkeys.get("hotkey") === "win+v",
+    );
+    expect(mock.getState().nativeRegisterCalls).toContainEqual({
+      id: "hotkey",
+      shortcut: "win+v",
+    });
+    expect(mock.getState().registeredShortcuts.has("win+v")).toBe(false);
+    expect(app.texts()).not.toContain(
+      "Shortcut could not be registered — it may be in use by another app",
+    );
+    // The recording error this fix removes: V arriving without its Win modifier.
+    expect(app.texts()).not.toContain(
+      "Include a modifier key (Ctrl, Alt, Shift, or Cmd/Win) or use a function key",
     );
   });
 

@@ -4,6 +4,11 @@
   "version": "0.1.1",
   "build": 1,
   "singleInstance": true,
+  "icon": {
+    "macos": "assets/icon-macos.png",
+    "windows": "assets/icon.png",
+    "linux": "assets/icon.png"
+  },
   "application": {
     "quitMode": "explicit"
   },

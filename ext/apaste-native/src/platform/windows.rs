@@ -2,12 +2,13 @@
 //! and `SendInput` Direct Paste backend.
 
 use std::{
+    cell::Cell,
     ffi::c_void,
     mem::size_of,
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -47,10 +48,10 @@ use windows::{
                 CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
                 GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK,
                 HWND_MESSAGE, IsWindow, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
-                PostMessageW, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
-                SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASS_STYLES, WNDCLASSW,
+                PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
+                SetForegroundWindow, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+                WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN,
+                WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASS_STYLES, WNDCLASSW,
             },
         },
     },
@@ -58,12 +59,16 @@ use windows::{
 };
 
 use crate::{
+    hotkey::{HookVerdict, HotkeyMods, SLOTS, SwallowSet, decide},
     model::{PasteResult, PermissionStatus},
     platform::{
-        CapturedKeyEvent, CapturedKeyModifiers, ClipboardSnapshot, ClipboardWritePayload,
+        CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, HotkeyHookHandle,
         PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle, dib_to_png,
         extract_cf_html,
-        keycodes::{code_to_fallback_key, is_modifier_code, windows_vk_to_code},
+        keycodes::{
+            RawModifierState, WinSwallowState, build_captured_modifiers, capture_decision,
+            code_to_fallback_key, windows_vk_to_code,
+        },
         png_to_dib, wrap_cf_html,
     },
 };
@@ -72,35 +77,136 @@ type ShortcutEventCallback = Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>;
 
 static WINDOWS_CAPTURE_CALLBACK: OnceLock<Mutex<Option<ShortcutEventCallback>>> = OnceLock::new();
 
+/// Win keys whose key-down the capture hook swallowed and that are still held
+/// (see [`WinSwallowState`]). Only the capture hook thread reads it while the hook runs; it is
+/// reset whenever a capture session starts.
+static CAPTURE_WIN_SWALLOWED: AtomicU8 = AtomicU8::new(0);
+
 fn capture_callback_slot() -> &'static Mutex<Option<ShortcutEventCallback>> {
     WINDOWS_CAPTURE_CALLBACK.get_or_init(|| Mutex::new(None))
 }
 
-struct WindowsShortcutCapture {
+/// A dedicated thread that owns one `WH_KEYBOARD_LL` hook and its message loop.
+///
+/// Windows calls a low-level hook by sending a message to the thread that installed it, so that
+/// thread must pump messages, and a hook that answers too slowly is silently removed. Each hook
+/// therefore runs on a thread of its own that does nothing else.
+struct LlHookThread {
     stop_flag: Arc<AtomicBool>,
-    hook_tid: Arc<AtomicU32>,
+    tid: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl ShortcutCaptureHandle for WindowsShortcutCapture {
+type LlHookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+
+impl LlHookThread {
+    /// Installs `proc` on a new thread. Returns `Ok(None)` when Windows refuses the hook.
+    fn spawn(name: &str, proc: LlHookProc) -> Result<Option<Self>, PlatformError> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tid = Arc::new(AtomicU32::new(0));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+
+        let stop_clone = Arc::clone(&stop_flag);
+        let tid_clone = Arc::clone(&tid);
+
+        let handle = thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                // Create the thread's message queue first, so a stop request posted right after
+                // the thread id is published always has a queue to land in.
+                let mut msg = MSG::default();
+                let _ = unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE) };
+                tid_clone.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+
+                let hook = match unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), HINSTANCE::default(), 0)
+                } {
+                    Ok(h) => h,
+                    Err(_) => {
+                        tid_clone.store(0, Ordering::SeqCst);
+                        let _ = ready_tx.send(false);
+                        return;
+                    }
+                };
+
+                let _ = ready_tx.send(true);
+
+                while !stop_clone.load(Ordering::SeqCst) {
+                    let res = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+                    if res.0 <= 0 {
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                let _ = unsafe { UnhookWindowsHookEx(hook) };
+                tid_clone.store(0, Ordering::SeqCst);
+            })
+            .map_err(|e| {
+                PlatformError::Clipboard(format!("failed to spawn Win32 keyboard hook thread: {e}"))
+            })?;
+
+        match ready_rx.recv() {
+            Ok(true) => Ok(Some(Self {
+                stop_flag,
+                tid,
+                handle: Some(handle),
+            })),
+            Ok(false) | Err(_) => {
+                let _ = handle.join();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Asks the thread to remove its hook and exit. Does not wait for it.
     fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = capture_callback_slot().lock() {
-            *guard = None;
-        }
-        let tid = self.hook_tid.load(Ordering::SeqCst);
+        let tid = self.tid.load(Ordering::SeqCst);
         if tid != 0 {
             let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
     }
 }
 
-impl Drop for WindowsShortcutCapture {
+impl Drop for LlHookThread {
     fn drop(&mut self) {
         self.stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+struct WindowsShortcutCapture {
+    thread: LlHookThread,
+}
+
+impl ShortcutCaptureHandle for WindowsShortcutCapture {
+    fn stop(&self) {
+        if let Ok(mut guard) = capture_callback_slot().lock() {
+            *guard = None;
+        }
+        self.thread.stop();
+    }
+}
+
+impl Drop for WindowsShortcutCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct WindowsHotkeyHook {
+    thread: LlHookThread,
+}
+
+impl HotkeyHookHandle for WindowsHotkeyHook {
+    fn stop(&self) {
+        self.thread.stop();
     }
 }
 
@@ -132,10 +238,6 @@ unsafe extern "system" fn ll_keyboard_proc(
         return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
     }
 
-    if !is_current_process_foreground() {
-        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
-    }
-
     let msg = w_param.0 as u32;
     let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
     let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
@@ -148,29 +250,39 @@ unsafe extern "system" fn ll_keyboard_proc(
         return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
     };
 
+    if !is_current_process_foreground() {
+        // Focus left the app while this hook still held back a Win key-down. The system never
+        // saw that press, so swallow its release as well instead of leaking a lone key-up.
+        if is_up && matches!(code, "MetaLeft" | "MetaRight") {
+            let state = WinSwallowState::from_bits(CAPTURE_WIN_SWALLOWED.load(Ordering::SeqCst));
+            let (next, swallow) = state.transition(code, false);
+            CAPTURE_WIN_SWALLOWED.store(next.bits(), Ordering::SeqCst);
+            if swallow {
+                return LRESULT(1);
+            }
+        }
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    let state = WinSwallowState::from_bits(CAPTURE_WIN_SWALLOWED.load(Ordering::SeqCst));
+    let (state_after, swallow) = capture_decision(state, code, is_down);
+    CAPTURE_WIN_SWALLOWED.store(state_after.bits(), Ordering::SeqCst);
+
+    // A swallowed Win key-down never reaches the OS, so its state is tracked in `state_after`
+    // instead of being read back from `GetAsyncKeyState`.
     let lctrl = is_vk_down(VK_LCONTROL);
     let rctrl = is_vk_down(VK_RCONTROL);
     let lalt = is_vk_down(VK_LMENU);
     let ralt = is_vk_down(VK_RMENU);
     let lshift = is_vk_down(VK_LSHIFT);
     let rshift = is_vk_down(VK_RSHIFT);
-    let lwin = is_vk_down(VK_LWIN);
-    let rwin = is_vk_down(VK_RWIN);
-
-    let mut control = lctrl || rctrl || is_vk_down(VK_CONTROL);
-    let mut alt = lalt || ralt || is_vk_down(VK_MENU);
-    let mut shift = lshift || rshift || is_vk_down(VK_SHIFT);
-    let mut platform = lwin || rwin;
-
-    match code {
-        "ControlLeft" | "ControlRight" => control = is_down,
-        "AltLeft" | "AltRight" => alt = is_down,
-        "ShiftLeft" | "ShiftRight" => shift = is_down,
-        "MetaLeft" | "MetaRight" => platform = is_down,
-        _ => {}
-    }
-
-    let alt_graph = ralt && lctrl;
+    let raw = RawModifierState {
+        control: lctrl || rctrl || is_vk_down(VK_CONTROL),
+        alt: lalt || ralt || is_vk_down(VK_MENU),
+        shift: lshift || rshift || is_vk_down(VK_SHIFT),
+        win: is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN),
+        alt_graph: ralt && lctrl,
+    };
     let event = CapturedKeyEvent {
         kind: if is_down {
             "keyDown".to_owned()
@@ -180,13 +292,7 @@ unsafe extern "system" fn ll_keyboard_proc(
         code: code.to_owned(),
         key: code_to_fallback_key(code).to_owned(),
         repeat: false,
-        modifiers: CapturedKeyModifiers {
-            control,
-            alt,
-            shift,
-            platform,
-            alt_graph,
-        },
+        modifiers: build_captured_modifiers(raw, state_after, code, is_down),
     };
 
     let callback = capture_callback_slot()
@@ -197,19 +303,95 @@ unsafe extern "system" fn ll_keyboard_proc(
         cb(event);
     }
 
-    let is_mod = is_modifier_code(code);
-    let is_win_key = matches!(code, "MetaLeft" | "MetaRight");
-    // Always pass through modifier key releases (and non-Win modifier presses) so Windows
-    // never leaves stuck modifier state. Swallow non-modifier keys and Win key-downs to
-    // prevent other apps' RegisterHotKey bindings and the Start menu from stealing focus.
-    if is_up && is_mod {
-        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    // Swallow non-modifier keys and Win key-downs so another app's RegisterHotKey binding or the
+    // Start menu cannot react to the keystroke being recorded. A Win release is swallowed only
+    // when its press was. Ctrl, Alt and Shift always pass through, so Windows never keeps a
+    // stuck modifier.
+    if swallow {
+        return LRESULT(1);
     }
-    if is_down && is_mod && !is_win_key {
+    unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) }
+}
+
+/// Tag in `dwExtraInfo` of every key event this app injects (Direct Paste and the hotkey mask
+/// key), so the hotkey hook never mistakes its own input for the user's.
+const APASTE_INPUT_MARKER: usize = 0x6150_4153;
+
+/// Virtual-key code Microsoft documents as unassigned. Pressing it between a Win key press and its
+/// release keeps the shell from treating the release as a lone tap that opens the Start menu.
+const MASK_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+thread_local! {
+    /// Keys whose press the hotkey hook swallowed. Only the hook thread touches it.
+    static HOTKEY_SWALLOWED: Cell<SwallowSet> = const { Cell::new(SwallowSet::new()) };
+}
+
+/// Modifiers the OS reports as held. The hotkey hook never swallows a modifier, so this state is
+/// current for every key except the one being processed, which is all the hook needs.
+fn read_held_modifiers() -> HotkeyMods {
+    HotkeyMods::new(
+        is_vk_down(VK_LCONTROL) || is_vk_down(VK_RCONTROL) || is_vk_down(VK_CONTROL),
+        is_vk_down(VK_LMENU) || is_vk_down(VK_RMENU) || is_vk_down(VK_MENU),
+        is_vk_down(VK_LSHIFT) || is_vk_down(VK_RSHIFT) || is_vk_down(VK_SHIFT),
+        is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN),
+    )
+}
+
+/// Injects the mask key so releasing Win (or Alt) after a hotkey does not open the Start menu (or
+/// a menu bar).
+fn inject_mask_key() {
+    let inputs = [key_input(MASK_VK, false), key_input(MASK_VK, true)];
+    let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+}
+
+/// Low-level keyboard hook of the native global hotkeys (see `crate::hotkey`).
+///
+/// Passes everything through except a press that exactly matches a registered hotkey, which it
+/// swallows so the shell never sees it. Runs on its own thread and must stay fast: it only reads
+/// atomics and a few key states, and never locks, allocates or logs. It looks at the pressed key
+/// and the held modifiers and nothing else; no key data is stored or forwarded.
+unsafe extern "system" fn hotkey_hook_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code != HC_ACTION as i32 {
         return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
     }
 
-    LRESULT(1)
+    let info = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
+    // Other software may inject real hotkeys (remappers, remote desktop), and `RegisterHotKey`
+    // honors them, so only this app's own tagged input is skipped. The check also stops the mask
+    // key injected below from re-entering the hook.
+    if info.dwExtraInfo == APASTE_INPUT_MARKER {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    let msg = w_param.0 as u32;
+    let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+    let Ok(vk) = u8::try_from(info.vkCode) else {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    };
+    if !is_down && !is_up {
+        return unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) };
+    }
+
+    let mut swallowed = HOTKEY_SWALLOWED.with(Cell::get);
+    let verdict = decide(&SLOTS, &mut swallowed, vk, is_down, read_held_modifiers);
+    HOTKEY_SWALLOWED.with(|cell| cell.set(swallowed));
+
+    match verdict {
+        HookVerdict::Pass => unsafe { CallNextHookEx(HHOOK::default(), n_code, w_param, l_param) },
+        HookVerdict::Swallow => LRESULT(1),
+        HookVerdict::Fire { slot, mask } => {
+            SLOTS.mark_fired(slot);
+            if mask {
+                inject_mask_key();
+            }
+            LRESULT(1)
+        }
+    }
 }
 
 const WM_STOP_WATCHER: u32 = WM_USER + 1;
@@ -547,71 +729,24 @@ impl PlatformBackend for WindowsBackend {
         if let Ok(mut guard) = capture_callback_slot().lock() {
             *guard = Some(on_event);
         }
+        // A new session starts with no Win key held back by an earlier one.
+        CAPTURE_WIN_SWALLOWED.store(0, Ordering::SeqCst);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let hook_tid = Arc::new(AtomicU32::new(0));
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
-
-        let stop_clone = Arc::clone(&stop_flag);
-        let tid_clone = Arc::clone(&hook_tid);
-
-        let handle = thread::Builder::new()
-            .name("apaste-win32-shortcut-capture".to_owned())
-            .spawn(move || {
-                let tid = unsafe { GetCurrentThreadId() };
-                tid_clone.store(tid, Ordering::SeqCst);
-
-                let hook = match unsafe {
-                    SetWindowsHookExW(
-                        WH_KEYBOARD_LL,
-                        Some(ll_keyboard_proc),
-                        HINSTANCE::default(),
-                        0,
-                    )
-                } {
-                    Ok(h) => h,
-                    Err(_) => {
-                        tid_clone.store(0, Ordering::SeqCst);
-                        let _ = ready_tx.send(false);
-                        return;
-                    }
-                };
-
-                let _ = ready_tx.send(true);
-
-                let mut msg = MSG::default();
-                while !stop_clone.load(Ordering::SeqCst) {
-                    let res = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
-                    if res.0 <= 0 {
-                        break;
-                    }
-                    unsafe {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-
-                let _ = unsafe { UnhookWindowsHookEx(hook) };
-                tid_clone.store(0, Ordering::SeqCst);
-            })
-            .map_err(|e| {
-                PlatformError::Clipboard(format!("failed to spawn Win32 shortcut capture: {e}"))
-            })?;
-
-        match ready_rx.recv() {
-            Ok(true) => Ok(Some(Box::new(WindowsShortcutCapture {
-                stop_flag,
-                hook_tid,
-                handle: Some(handle),
-            }))),
-            Ok(false) | Err(_) => {
+        let thread = match LlHookThread::spawn("apaste-win32-shortcut-capture", ll_keyboard_proc) {
+            Ok(Some(thread)) => thread,
+            failed => {
                 if let Ok(mut guard) = capture_callback_slot().lock() {
                     *guard = None;
                 }
-                let _ = handle.join();
-                Ok(None)
+                return failed.map(|_| None);
             }
-        }
+        };
+        Ok(Some(Box::new(WindowsShortcutCapture { thread })))
+    }
+
+    fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError> {
+        let hook = LlHookThread::spawn("apaste-win32-hotkey-hook", hotkey_hook_proc)?;
+        Ok(hook.map(|thread| Box::new(WindowsHotkeyHook { thread }) as Box<dyn HotkeyHookHandle>))
     }
 }
 
@@ -910,7 +1045,7 @@ fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
                     KEYBD_EVENT_FLAGS(0)
                 },
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: APASTE_INPUT_MARKER,
             },
         },
     }

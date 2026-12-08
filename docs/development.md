@@ -62,12 +62,12 @@ apaste/
 ├── README.md                   # 项目概览与快捷键速查
 ├── RELEASE.md                  # SemVer、发布通道与 nsh/updater 治理
 ├── CHANGELOG.md                # Keep a Changelog 变更记录
-├── nsh.json                    # NSH 应用配置（名称、版本、主题、入口、更新公钥）
+├── nsh.json                    # NSH 应用配置（名称、版本、图标、主题、入口、更新公钥）
 ├── theme.json                  # 语义化设计令牌（亮色/暗色主题变量）
 ├── tsconfig.json               # TypeScript 编译选项
 ├── App.tsx                     # 应用主入口与全局窗口调度
 ├── App.test.tsx                # 应用层 TSX 集成测试
-├── assets/                     # 应用图标、托盘图标等静态资源
+├── assets/                     # 应用图标（SVG 源文件与生成的 PNG）、托盘图标等静态资源
 ├── locales/                    # 多语言本地化资源（中文/英文等）
 ├── src/
 │   ├── windows/                # 窗口生命周期、托盘、全局快捷键与多屏抽屉定位
@@ -117,8 +117,23 @@ nsh test
 
 - **日志输出**：运行 `nsh run` 前可设置 `RUST_LOG=apaste_native=debug` 查看 Rust 原生线程中的剪贴板变更事件、隐私标记过滤命中情况与数据库耗时。
 - **避免污染个人剪贴板库**：调试破坏性迁移或测试批量写入时，建议为测试环境配置独立的临时数据目录，避免影响日常工作剪贴板数据。
-- **Windows 全局快捷键排查**：若全局快捷键注册失败，检查是否与其他软件（或系统内置 `Win + V`）冲突，并确认托盘菜单仍可作为兜底呼出入口。
+- **Windows 全局快捷键排查**：若全局快捷键注册失败，检查是否与其他软件冲突，并确认托盘菜单仍可作为兜底呼出入口。含 Win 键的组合键（如 `Win + V`）在 `GlobalShortcut`（`RegisterHotKey`）被系统拒绝后，会改由 Rust 引擎的原生键盘钩子接管（`ext/apaste-native/src/hotkey.rs` 与 `platform/windows.rs`）；若此时仍提示“被占用”，说明钩子也无法服务该组合（例如不含 Win 键、与另一个热键重复，或钩子安装失败）。焦点在管理员权限窗口时钩子收不到按键，属于预期限制。
 - **性能排查**：确保所有 SQLite 查询、图片缩略图读写与剪贴板读取均处于 `blocking(...)` 内执行，避免在 UI 主线程进行同步阻塞操作。
+
+### 应用图标
+
+`nsh.json` 的 `icon` 指向 `assets/icon.png`（Windows / Linux，图稿铺满画布）与 `assets/icon-macos.png`（macOS，图稿在透明画布内缩进到 824/1024）。nsh 只接受方形 PNG，不接受 SVG，所以 `assets/app-icon.svg` 是源文件，两个 PNG 是提交进仓库的生成物。修改 SVG 后用下面的命令重新生成（需要 `rsvg-convert` 与 ImageMagick 7 的 `magick`）：
+
+```bash
+rsvg-convert -w 1024 -h 1024 assets/app-icon.svg -o assets/icon.png
+rsvg-convert -w 2048 -h 2048 assets/app-icon.svg \
+  | magick png:- -crop 1792x1792+128+128 +repage -resize 824x824 \
+      -background none -gravity center -extent 1024x1024 assets/icon-macos.png
+```
+
+- 裁剪参数 `1792x1792+128+128` 对应 SVG 中圆角方块占 128 单位画布的 8–120 范围；改动 SVG 外框尺寸时需同步调整。
+- 嵌入 Windows `aPaste.exe` 的图标只能由 Windows 主机上的 `nsh package --target windows` 生成（release 工作流本来就跑在 `windows-latest`），在 macOS 上打 Windows 包不会嵌入图标。
+- 托盘图标 `assets/tray-icon.svg` 独立使用（`App.tsx` 的 `Tray.set`），不受 `icon` 影响。
 
 ---
 

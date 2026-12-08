@@ -179,7 +179,7 @@ describe("src/ui design system", () => {
       height: 1000,
     });
 
-    expect(app.texts()).toContain("Normalize: PASS (17/17)");
+    expect(app.texts()).toContain("Normalize: PASS (21/21)");
   });
 
   test("ShortcutRecorder supports recording, conflict detection, validation, clear, and reset to default", async () => {
@@ -301,5 +301,23 @@ describe("src/ui design system", () => {
           .texts()
           .some((line) => line.includes("Starts: 1 | Stops: 1")),
     );
+
+    // Win+V arrives as the native hook reports it: the Win key goes down with the platform
+    // modifier, then V. The recorder previews the modifier and then stores Win+V.
+    await app.press("id:shortcut-recorder");
+    await app.waitUntil(() =>
+      app
+        .texts()
+        .some((line) => line.includes("Starts: 2 | Stops: 1")),
+    );
+    await app.press("id:btn-emit-native-win-v");
+    await app.waitUntil(
+      () =>
+        app.texts().includes("Shortcut: win+v | Recording: false") &&
+        app
+          .texts()
+          .some((line) => line.includes("Starts: 2 | Stops: 2")),
+    );
+    expect(app.shows("id:shortcut-recorder-error")).toBe(false);
   });
 });

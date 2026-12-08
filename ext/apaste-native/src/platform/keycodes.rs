@@ -263,6 +263,125 @@ pub fn windows_vk_to_code(vk: u32, extended: bool) -> Option<&'static str> {
     }
 }
 
+const WIN_LEFT_BIT: u8 = 0b01;
+const WIN_RIGHT_BIT: u8 = 0b10;
+
+/// Windows keys whose key-down the capture hook swallowed and that are still held.
+///
+/// The system never sees a swallowed key-down, so `GetAsyncKeyState` reports that Win key as
+/// released. Microsoft documents that a low-level hook runs before the asynchronous key state is
+/// updated, so even the key being processed cannot be read back. The hook therefore tracks the
+/// Win keys it swallowed itself and adds them to the modifiers of every later event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub struct WinSwallowState(u8);
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl WinSwallowState {
+    /// Rebuilds the state from the bits stored in an atomic.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & (WIN_LEFT_BIT | WIN_RIGHT_BIT))
+    }
+
+    /// Bits to store in an atomic.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Whether any swallowed Win key is still held.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    /// Applies a Win key transition and returns the new state plus whether the hook swallows it.
+    ///
+    /// A key-down is always swallowed and remembered. A key-up is swallowed only when its
+    /// key-down was, so the system never receives a release without a press.
+    #[must_use]
+    pub fn transition(self, code: &str, is_down: bool) -> (Self, bool) {
+        let bit = match code {
+            "MetaLeft" => WIN_LEFT_BIT,
+            "MetaRight" => WIN_RIGHT_BIT,
+            _ => return (self, false),
+        };
+        if is_down {
+            (Self(self.0 | bit), true)
+        } else {
+            (Self(self.0 & !bit), self.0 & bit != 0)
+        }
+    }
+}
+
+/// Decides whether the capture hook swallows a key event and returns the updated Win state.
+///
+/// Non-modifier keys and Win key-downs are swallowed so another app's `RegisterHotKey` binding or
+/// the Start menu cannot react to the keystroke being recorded. Ctrl, Alt and Shift always pass
+/// through in both directions so the system never keeps a stuck modifier.
+#[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn capture_decision(
+    state: WinSwallowState,
+    code: &str,
+    is_down: bool,
+) -> (WinSwallowState, bool) {
+    if matches!(code, "MetaLeft" | "MetaRight") {
+        state.transition(code, is_down)
+    } else {
+        (state, !is_modifier_code(code))
+    }
+}
+
+/// Modifier state the OS reports through `GetAsyncKeyState`, valid for keys the hook passed on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub struct RawModifierState {
+    /// Either Control key is down.
+    pub control: bool,
+    /// Either Alt key is down.
+    pub alt: bool,
+    /// Either Shift key is down.
+    pub shift: bool,
+    /// Either Win key is down, as far as the OS knows.
+    pub win: bool,
+    /// Right Alt together with left Control (AltGr on layouts that synthesize it).
+    pub alt_graph: bool,
+}
+
+/// Builds the modifiers of a captured event.
+///
+/// `win_after` is the swallowed-Win state after this event was applied. The modifier key being
+/// pressed or released always reflects the event itself, because the OS state lags behind it.
+#[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn build_captured_modifiers(
+    raw: RawModifierState,
+    win_after: WinSwallowState,
+    code: &str,
+    is_down: bool,
+) -> CapturedKeyModifiers {
+    let mut control = raw.control;
+    let mut alt = raw.alt;
+    let mut shift = raw.shift;
+    let mut platform = raw.win || win_after.any();
+    match code {
+        "ControlLeft" | "ControlRight" => control = is_down,
+        "AltLeft" | "AltRight" => alt = is_down,
+        "ShiftLeft" | "ShiftRight" => shift = is_down,
+        "MetaLeft" | "MetaRight" => platform = is_down || win_after.any(),
+        _ => {}
+    }
+    CapturedKeyModifiers {
+        control,
+        alt,
+        shift,
+        platform,
+        alt_graph: raw.alt_graph,
+    }
+}
+
 /// Maps a macOS Carbon/CoreGraphics virtual `CGKeyCode` (`kVK_*`) to a W3C `code` string.
 #[must_use]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -397,6 +516,146 @@ mod tests {
         assert_eq!(macos_keycode_to_code(0x3B), Some("ControlLeft"));
         assert_eq!(macos_keycode_to_code(0x7B), Some("ArrowLeft"));
         assert_eq!(macos_keycode_to_code(0xFF), None);
+    }
+
+    fn modifiers_after(
+        state: WinSwallowState,
+        raw: RawModifierState,
+        code: &str,
+        is_down: bool,
+    ) -> (WinSwallowState, bool, CapturedKeyModifiers) {
+        let (next, swallow) = capture_decision(state, code, is_down);
+        (
+            next,
+            swallow,
+            build_captured_modifiers(raw, next, code, is_down),
+        )
+    }
+
+    #[test]
+    fn win_down_swallowed_then_key_reports_platform() {
+        // Regression: the hook swallows the Win key-down, so the OS never reports Win as held
+        // (`raw.win` stays false) and the following V used to lose its platform modifier.
+        let raw = RawModifierState::default();
+        let (state, swallowed, win_mods) =
+            modifiers_after(WinSwallowState::default(), raw, "MetaLeft", true);
+        assert!(swallowed);
+        assert!(win_mods.platform);
+
+        let (state, swallowed, v_mods) = modifiers_after(state, raw, "KeyV", true);
+        assert!(swallowed);
+        assert!(v_mods.platform);
+        assert!(!v_mods.control && !v_mods.alt && !v_mods.shift);
+        assert!(state.any());
+    }
+
+    #[test]
+    fn win_up_swallowed_only_if_down_was() {
+        let (state, swallow) = capture_decision(WinSwallowState::default(), "MetaLeft", false);
+        assert!(
+            !swallow,
+            "a release whose press was not swallowed must pass through"
+        );
+        assert!(!state.any());
+
+        let (state, _) = capture_decision(WinSwallowState::default(), "MetaLeft", true);
+        let (state, swallow) = capture_decision(state, "MetaLeft", false);
+        assert!(swallow);
+        assert!(!state.any());
+    }
+
+    #[test]
+    fn left_right_win_independent() {
+        let (state, _) = capture_decision(WinSwallowState::default(), "MetaLeft", true);
+        let (state, _) = capture_decision(state, "MetaRight", true);
+        let (state, swallow) = capture_decision(state, "MetaLeft", false);
+        assert!(swallow);
+        assert!(state.any(), "the right Win key is still held");
+        let mods = build_captured_modifiers(RawModifierState::default(), state, "KeyV", true);
+        assert!(mods.platform);
+
+        let (state, swallow) = capture_decision(state, "MetaRight", false);
+        assert!(swallow);
+        assert!(!state.any());
+    }
+
+    #[test]
+    fn from_bits_ignores_unknown_bits_and_default_is_empty() {
+        assert!(!WinSwallowState::default().any());
+        assert_eq!(
+            WinSwallowState::from_bits(0b1111_1100),
+            WinSwallowState::default()
+        );
+        let both = WinSwallowState::from_bits(0b11);
+        assert!(both.any());
+        assert_eq!(both.bits(), 0b11);
+    }
+
+    #[test]
+    fn capture_decision_swallows_keys_but_passes_ctrl_alt_shift() {
+        let state = WinSwallowState::default();
+        for code in ["KeyV", "Space", "F8", "Escape", "Digit1"] {
+            assert!(capture_decision(state, code, true).1, "{code} down");
+            assert!(capture_decision(state, code, false).1, "{code} up");
+        }
+        for code in [
+            "ControlLeft",
+            "ControlRight",
+            "ShiftLeft",
+            "ShiftRight",
+            "AltLeft",
+            "AltRight",
+        ] {
+            assert!(!capture_decision(state, code, true).1, "{code} down");
+            assert!(!capture_decision(state, code, false).1, "{code} up");
+        }
+        // A Win key-down is always swallowed, which a plain modifier is not.
+        assert!(capture_decision(state, "MetaRight", true).1);
+    }
+
+    #[test]
+    fn modifier_event_reflects_itself_not_the_lagging_os_state() {
+        // The OS has not yet marked Control as held when its own key-down reaches the hook.
+        let (_, _, down) = modifiers_after(
+            WinSwallowState::default(),
+            RawModifierState::default(),
+            "ControlLeft",
+            true,
+        );
+        assert!(down.control);
+
+        // ...and still reports it held when its key-up reaches the hook.
+        let raw = RawModifierState {
+            control: true,
+            ..RawModifierState::default()
+        };
+        let (_, _, up) = modifiers_after(WinSwallowState::default(), raw, "ControlLeft", false);
+        assert!(!up.control);
+    }
+
+    #[test]
+    fn win_release_without_swallowed_press_clears_platform() {
+        // Win was pressed before the hook started: the OS still reports it held during the
+        // release, but the release event itself says it is gone.
+        let raw = RawModifierState {
+            win: true,
+            ..RawModifierState::default()
+        };
+        let (_, swallowed, mods) =
+            modifiers_after(WinSwallowState::default(), raw, "MetaLeft", false);
+        assert!(!swallowed);
+        assert!(!mods.platform);
+    }
+
+    #[test]
+    fn os_reported_win_still_counts_for_unswallowed_press() {
+        // A Win press the hook did not swallow (focus was elsewhere) is visible to the OS.
+        let raw = RawModifierState {
+            win: true,
+            ..RawModifierState::default()
+        };
+        let (_, _, mods) = modifiers_after(WinSwallowState::default(), raw, "KeyV", true);
+        assert!(mods.platform);
     }
 
     #[test]

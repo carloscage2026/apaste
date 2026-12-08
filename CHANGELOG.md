@@ -8,6 +8,16 @@
 
 ## [Unreleased]
 
+### 新增（Added）
+
+- **Windows 键组合快捷键（如 `Win + V`）**：设置页可以录制含 Win 键的组合，并真正生效。`GlobalShortcut`（`RegisterHotKey`）被系统拒绝后，由新增的原生键盘钩子（`ext/apaste-native/src/hotkey.rs`、`platform/windows.rs`）接管，匹配时吞掉按键并注入掩码键避免弹出开始菜单；前端新增 `src/store/nativeHotkeys.ts` 负责注册与 50 ms 轮询。焦点在管理员权限窗口时钩子不触发（UIPI），属预期限制。
+- **应用图标**：`nsh.json` 新增 `icon`，由 `assets/app-icon.svg` 生成 `assets/icon.png`（Windows / Linux）与 `assets/icon-macos.png`（macOS）。此前打包出的 `aPaste.exe` 不含图标资源，窗口、任务栏与安装器均显示系统默认图标。
+
+### 修复（Fixed）
+
+- **录制快捷键时丢失 Win 修饰键**：Windows 捕获钩子吞掉 Win 键按下后仍用 `GetAsyncKeyState` 读取其状态，导致随后的 `V` 被判为“需要修饰键”，`Win + V` 无法录制。现由钩子自行记录被吞掉的 Win 键；Win 键的抬起仅在其按下被吞掉时才吞掉。
+- Direct Paste 注入的按键现在带有应用自有标记，避免被原生热键钩子误判为用户输入。
+
 ## [0.1.1] - 2026-12-07
 
 ### 新增（Added）

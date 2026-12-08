@@ -12,7 +12,7 @@ aPaste 采用「轻 UI 壳 + 响应式信号状态 + Rust `nshm` 原生引擎」
 - **应用设计系统层（`src/ui/`）**：基于 `nsh/base` 构建主题化无障碍原语（Button、Input、Popover、Toast 等），使用语义化主题 Token，被所有业务组件复用。
 - **领域组件层（`src/components/`）**：包括 `DrawerHeader`、`CardStrip`、`ClipCard`、`QuickPreview`、`PasteStackBar` 等，负责底部横向虚拟化卡片列表与快捷交互。
 - **响应式状态层（`src/store/`）**：持有私有 `signal`，仅暴露只读访问器与语义化操作函数，防止视图层直接篡改状态或反向依赖原生实现。
-- **Rust `nshm` 原生引擎层（`ext/apaste-native/`）**：通过 `blocking(...)` 将全部磁盘 I/O、SQLite 查询、图像解码、剪贴板监听与输入注入移出 UI 线程，按模块隔离 `db`、`media`、`classifier`、`stack` 与 `platform/{windows,macos,linux}`。
+- **Rust `nshm` 原生引擎层（`ext/apaste-native/`）**：通过 `blocking(...)` 将全部磁盘 I/O、SQLite 查询、图像解码、剪贴板监听与输入注入移出 UI 线程，按模块隔离 `db`、`media`、`classifier`、`stack`、`hotkey`（原生全局热键判定与注册表）与 `platform/{windows,macos,linux}`。
 
 ```mermaid
 flowchart TB
@@ -31,7 +31,7 @@ flowchart TB
     Stack["stack (Paste Stack 队列调度)"]
     DB["db (SQLite WAL + FTS5 全文检索)"]
     Media["media (内容寻址媒体存储与缩略图)"]
-    Platform["platform/{windows,macos,linux} (剪贴板监听 / 隐私过滤 / Direct Paste)"]
+    Platform["platform/{windows,macos,linux} (剪贴板监听 / 隐私过滤 / Direct Paste / 快捷键捕获与原生热键钩子)"]
   end
 
   subgraph OS["操作系统与持久化边界"]
@@ -171,6 +171,11 @@ stateDiagram-v2
 - **剪贴板监听**：创建独立后台消息线程与隐藏消息窗口（`HWND_MESSAGE`），调用 `AddClipboardFormatListener` 订阅 `WM_CLIPBOARDUPDATE` 事件；结合 `GetClipboardSequenceNumber()` 跳过自身写入引起的回调。
 - **来源应用识别**：读取 `GetForegroundWindow()` 对应进程 PID，提取可执行路径、进程名与窗口信息，用于来源标签显示及 `ignored_apps` 过滤。
 - **多显示器抽屉定位**：在呼出抽屉前捕获光标或当前前台窗口所在监视器工作区（`MonitorFromPoint` / `MonitorFromWindow` + `GetMonitorInfoW`），按当前监视器 DPI 计算底部工作区坐标（避让任务栏）。
+- **快捷键录制与原生热键钩子**：
+  1. **录制**：设置页录制快捷键时启动 `WH_KEYBOARD_LL` 捕获钩子，吞掉被录制的按键，避免系统或其他应用抢占。被吞掉的 Win 键按下系统从未见到，`GetAsyncKeyState` 读不到它，所以钩子自己记录哪些 Win 键被吞掉（`platform/keycodes.rs` 的 `WinSwallowState`），否则随后的 `V` 会丢失 Win 修饰键，录不成 `Win + V`。
+  2. **注册**：全局快捷键先走 `GlobalShortcut`（`RegisterHotKey`，焦点在管理员窗口时也能触发）。含 Win 键的组合（典型是被系统剪贴板历史占用的 `Win + V`）被拒绝后，回退到第二个 `WH_KEYBOARD_LL` 钩子（`hotkey.rs` 的纯逻辑 + `platform/windows.rs` 的钩子线程）：精确匹配已注册的修饰键与主键后吞掉该按键，并注入一个未分配的 `vkE8` 掩码键，防止松开 Win 键时弹出开始菜单。钩子回调只读原子变量，不加锁、不分配，超时会被系统静默摘除。
+  3. **通知**：引擎无法回调 JS，命中的热键置位标志，`src/store/nativeHotkeys.ts` 每 50 ms 轮询一次（仅在有原生热键注册时）。
+  4. **限制与隐私**：钩子收不到发往更高权限（管理员）窗口的按键（UIPI），此时系统自带行为照常；钩子只比较按键与已注册组合，不记录、不外传按键内容。
 - **Direct Paste 与安全回退**：
   1. 呼出抽屉前记录原焦点窗口句柄 `target_hwnd`。
   2. 用户选择卡片后，先写入系统剪贴板，隐藏抽屉并将焦点还原给 `target_hwnd`（必要时通过 `AttachThreadInput` / `SetForegroundWindow` 协作）。

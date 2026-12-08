@@ -101,6 +101,33 @@ function runNormalizeKeyEventChecks(): string {
     "ctrl+shift+v",
   );
 
+  // Windows-key combinations: the capture hook reports V with the platform modifier set.
+  checkShortcut(
+    "win+v",
+    makeKeyEvent("v", "KeyV", { platform: true }),
+    "windows",
+    "win+v",
+  );
+  checkShortcut(
+    "win+shift+v",
+    makeKeyEvent("V", "KeyV", { platform: true, shift: true }),
+    "windows",
+    "shift+win+v",
+  );
+  checkShortcut(
+    "ctrl+win+s",
+    makeKeyEvent("s", "KeyS", { control: true, platform: true }),
+    "windows",
+    "ctrl+win+s",
+  );
+  // The same V without its Win modifier is what a capture hook that lost the Win state reports:
+  // it must read as a bare key, never as Win+V.
+  const bareV = normalizeKeyEvent(makeKeyEvent("v", "KeyV"), "windows");
+  check(
+    "v without win needs_modifier",
+    bareV.kind === "invalid" && bareV.reason === "needs_modifier",
+  );
+
   const esc = normalizeKeyEvent(makeKeyEvent("Escape", "Escape"), "windows");
   check("escape cancel", esc.kind === "cancel");
 
@@ -185,7 +212,7 @@ function runNormalizeKeyEventChecks(): string {
   );
 
   return failures.length === 0
-    ? "Normalize: PASS (17/17)"
+    ? "Normalize: PASS (21/21)"
     : `Normalize: FAIL (${failures.join(", ")})`;
 }
 
@@ -475,6 +502,40 @@ function UiHarness() {
               class="rounded-(--radius) border border-border bg-surface px-2 py-1"
             >
               <Text class="text-xs text-foreground">Emit Native Shortcut</Text>
+            </View>
+            <View
+              testID="btn-emit-native-win-v"
+              focusable={false}
+              onPress={() => {
+                // What the Windows capture hook reports for Win+V: the Win key goes down with
+                // the platform modifier set, then V goes down while it is still held.
+                const withWin = {
+                  control: false,
+                  alt: false,
+                  shift: false,
+                  platform: true,
+                  altGraph: false,
+                };
+                queuedNativeEvents.push(
+                  {
+                    kind: "keyDown",
+                    code: "MetaLeft",
+                    key: "Meta",
+                    repeat: false,
+                    modifiers: withWin,
+                  },
+                  {
+                    kind: "keyDown",
+                    code: "KeyV",
+                    key: "v",
+                    repeat: false,
+                    modifiers: withWin,
+                  },
+                );
+              }}
+              class="rounded-(--radius) border border-border bg-surface px-2 py-1"
+            >
+              <Text class="text-xs text-foreground">Emit Native Win+V</Text>
             </View>
           </View>
         </View>

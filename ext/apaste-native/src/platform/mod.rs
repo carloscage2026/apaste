@@ -15,7 +15,9 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-pub use keycodes::{CapturedKeyEvent, CapturedKeyModifiers};
+pub use keycodes::CapturedKeyEvent;
+#[cfg(target_os = "macos")]
+pub use keycodes::CapturedKeyModifiers;
 
 /// Snapshot of system clipboard state and source application context at capture time.
 #[derive(Debug, Clone, Default)]
@@ -76,6 +78,12 @@ pub trait ShortcutCaptureHandle: Send + Sync {
     fn stop(&self);
 }
 
+/// Handle controlling a running OS-level hotkey hook (see `crate::hotkey`).
+pub trait HotkeyHookHandle: Send + Sync {
+    /// Stops the hotkey hook and joins its background thread.
+    fn stop(&self);
+}
+
 /// Abstraction implemented by each OS backend (`windows`, `macos`, `linux`).
 pub trait PlatformBackend: Send + Sync {
     /// Returns current Accessibility / Direct Paste capability status.
@@ -109,6 +117,13 @@ pub trait PlatformBackend: Send + Sync {
         &self,
         on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
     ) -> Result<Option<Box<dyn ShortcutCaptureHandle>>, PlatformError>;
+
+    /// Starts the OS-level low-level keyboard hook that serves native global hotkeys, the
+    /// fallback for combinations such as Win+V that `RegisterHotKey` cannot claim.
+    ///
+    /// The hook reads its bindings from `crate::hotkey::SLOTS`. Returns `Ok(None)` when the
+    /// current platform has no such hook.
+    fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError>;
 }
 
 /// Instantiates the platform backend for the current target OS.
@@ -443,6 +458,10 @@ impl PlatformBackend for FallbackBackend {
         &self,
         _on_event: Arc<dyn Fn(CapturedKeyEvent) + Send + Sync>,
     ) -> Result<Option<Box<dyn ShortcutCaptureHandle>>, PlatformError> {
+        Ok(None)
+    }
+
+    fn start_hotkey_hook(&self) -> Result<Option<Box<dyn HotkeyHookHandle>>, PlatformError> {
         Ok(None)
     }
 }
