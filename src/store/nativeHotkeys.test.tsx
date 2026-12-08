@@ -89,10 +89,14 @@ const outcomesLine = (app: { texts: () => string[] }) =>
   app.texts().find((line) => line.startsWith("Outcomes:")) ?? "";
 
 describe("src/store/nativeHotkeys against the real engine", () => {
-  test("the engine exports every function the bridge calls, and refuses what it cannot serve", async () => {
+  test("the engine exports every function the bridge calls and answers each registration", async () => {
     // No stand-in here: the bridge calls the compiled Rust module. A name that differs between
     // the two sides would not fail the type check at runtime, because the bridge guards each
     // call with `typeof`, and would silently turn every registration into "occupied".
+    //
+    // What the engine does with Win+V depends on the machine running the test: only Windows has
+    // a hotkey hook, and there the call installs a real low-level keyboard hook in the test
+    // process. So the test asserts what holds everywhere, and always stops the hook at the end.
     const app = await open("./nativeHotkeys.harness.tsx", {
       platform: "windows",
       width: 800,
@@ -104,16 +108,18 @@ describe("src/store/nativeHotkeys against the real engine", () => {
       "EngineApi: function,function,function,function",
     );
 
-    // A shortcut without the Windows key is left to GlobalShortcut on every platform.
-    await app.press("id:btn-reg-alt-shortcut");
-    await app.waitUntil(() => outcomesLine(app).includes("reg-alt:false"));
+    try {
+      // A shortcut without the Windows key is left to GlobalShortcut on every platform.
+      await app.press("id:btn-reg-alt-shortcut");
+      await app.waitUntil(() => outcomesLine(app).includes("reg-alt:false"));
 
-    // The real engine has no hotkey hook on this host and so refuses Win+V as well.
-    await app.press("id:btn-reg-hotkey-v");
-    await app.waitUntil(() => outcomesLine(app).includes("reg-v:false"));
-
-    // Stopping with nothing registered is harmless.
-    await app.press("id:btn-stop");
+      // Win+V is answered with a definite yes or no, never left pending.
+      await app.press("id:btn-reg-hotkey-v");
+      await app.waitUntil(() => /reg-v:(true|false)/.test(outcomesLine(app)));
+    } finally {
+      // Always release the hook, so a failed assertion cannot leave one installed.
+      await app.press("id:btn-stop");
+    }
     await app.waitUntil(() => outcomesLine(app).includes("stopped"));
   });
 });
