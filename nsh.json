@@ -1,7 +1,7 @@
 {
   "name": "aPaste",
   "id": "dev.apaste.app",
-  "version": "0.1.2-beta.2",
+  "version": "0.1.2-beta.3",
   "build": 1,
   "singleInstance": true,
   "icon": {
@@ -15,6 +15,9 @@
   "theme": "./theme.json",
   "updater": {
     "github": "carloscage2026/apaste",
+    "channels": {
+      "beta": "https://github.com/carloscage2026/apaste/releases/download/beta-channel/latest.json"
+    },
     "publicKey": "LeA7GYywqWAzQQKCdpwXp/+fEJYhxX57+NJoZiFZJts="
   },
   "dependencies": {

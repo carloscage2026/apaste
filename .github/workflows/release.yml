@@ -248,3 +248,32 @@ jobs:
           body_path: release-notes.md
           prerelease: ${{ steps.channel.outputs.prerelease == 'true' }}
           files: release-assets/*
+
+      - name: Publish rolling beta channel manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # nsh.json `updater.channels.beta` points at this fixed tag, because the
+          # default `github` source skips prereleases. Archive URLs inside the manifest
+          # are absolute (--base-url above), so they keep pointing at the versioned release.
+          # Stable tags are published here too, so beta users still receive stable releases.
+          if [ ! -f release-assets/latest.json ] || [ ! -f release-assets/latest.json.sig ]; then
+            echo "::warning::No signed latest.json found; skipping the beta channel manifest."
+            exit 0
+          fi
+
+          CHANNEL_TAG="beta-channel"
+          if ! gh release view "$CHANNEL_TAG" >/dev/null 2>&1; then
+            gh release create "$CHANNEL_TAG" \
+              --title "aPaste beta channel" \
+              --notes "Rolling update manifest for the in-app beta channel. Do not download builds from this release; use the versioned releases instead." \
+              --prerelease \
+              --latest=false
+          fi
+
+          shopt -s nullglob
+          gh release upload "$CHANNEL_TAG" \
+            release-assets/latest.json \
+            release-assets/latest.json.sig \
+            release-assets/notes.*.md \
+            --clobber

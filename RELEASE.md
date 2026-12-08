@@ -53,6 +53,16 @@ aPaste 严格遵循 **SemVer 2.0.0**（`MAJOR.MINOR.PATCH[-PRERELEASE]`）：
 | `stable` | `vX.Y.Z`（如 `v0.1.0`） | 正式发布（`prerelease: false`） | 所有生产用户；`releases/latest/download/latest.json` 默认指向此通道 |
 | `beta` | `vX.Y.Z-beta.N` / `vX.Y.Z-rc.N` | 预发布（`prerelease: true`） | 尝鲜与回归测试用户；不会覆盖稳定版 `latest` 指针 |
 
+**应用内测试版通道的清单托管**：`nsh.json` 的 `updater.github` 只读取最新**正式** Release 的 `latest.json`，会跳过 prerelease，所以 beta 版本不会出现在默认源里。应用内「测试版」通道（`checkForUpdate({ channel: "beta" })`）读取 `nsh.json` 中 `updater.channels.beta` 声明的固定地址：
+
+```
+https://github.com/carloscage2026/apaste/releases/download/beta-channel/latest.json
+```
+
+- `beta-channel` 是一个**滚动 Release**（prerelease，非 latest），只存放最新的 `latest.json` 与 `latest.json.sig`，不存放安装包。清单中的安装包 URL 是指向对应版本化 Release 的绝对地址。
+- 发布工作流在**每次**打标签发布时都会覆盖它，包括正式版。通道之间不会回退，测试版用户只查询这个清单，所以正式版也必须写入，测试版用户才能升级到它。
+- `channels` 打包进客户端的 `nsh.json`，**已安装的旧版本无法通过更新获得**。新增或改名通道后，用户需要手动安装一次新版本。
+
 ---
 
 ## 4. 内置自动更新架构（`nsh/updater`）
@@ -141,6 +151,8 @@ nsh update-manifest *.zip *.tar.gz \
 - [ ] 确认 GitHub Actions `Release` 工作流三端构建、`update-manifest` 签名与 Release 创建全部成功。
 - [ ] 确认 Release 页面包含 Windows（`aPaste-<ver>-windows-x86_64.zip`、`aPaste-<ver>-windows-x86_64-setup.exe`）以及 `latest.json`、`latest.json.sig`（若已重新启用 macOS / Linux 构建矩阵，则同步核对其 `.tar.gz` 归档）。
 - [ ] 若为 `-beta` / `-rc` 标签，核对 GitHub Release 已被标记为 **Pre-release**。
+- [ ] 核对 `beta-channel` Release 中的 `latest.json` 与 `latest.json.sig` 已更新为本次版本（`https://github.com/carloscage2026/apaste/releases/download/beta-channel/latest.json` 中的 `version` 字段）。
+- [ ] 在已安装测试版的客户端选择「测试版」通道并检查更新，确认不再报 `the package declares no such channel`。
 - [ ] 在旧版本客户端实测 `checkForUpdate()` -> `downloadUpdate()` -> `installAndRestart()` / `installOnQuit()` 完整链路。
 
 ---
