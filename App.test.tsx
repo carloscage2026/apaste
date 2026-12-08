@@ -159,10 +159,15 @@ function createMockNativeModules(options: {
   acceptNativeHotkeys?: boolean;
   /** Whether the native key-capture hook is available to the shortcut recorder. */
   nativeCapture?: boolean;
+  /** Initial multi-display placement policy (`"active_window"` by default). */
+  initialDisplayMode?: "active_window" | "cursor" | "primary";
+  /** JSON-serializable active display context returned by `APasteEngine.getActiveDisplayContext`. */
+  activeDisplayContext?: Record<string, unknown>;
 }) {
   let initCalls = 0;
   let watcherStartCalls = 0;
   let foregroundCaptureCalls = 0;
+  let activeDisplayCalls = 0;
   let saveS3Calls = 0;
   let syncNowCalls = 0;
   let traySetCalls = 0;
@@ -183,6 +188,7 @@ function createMockNativeModules(options: {
     launch_at_login: false,
     update_channel: "stable",
     sound_effects: true,
+    display_mode: options.initialDisplayMode ?? "active_window",
   };
 
   const s3Cfg = {
@@ -250,6 +256,15 @@ function createMockNativeModules(options: {
     "APasteEngine.captureForegroundTarget": async () => {
       foregroundCaptureCalls += 1;
       return "mock-foreground-target";
+    },
+    "APasteEngine.getActiveDisplayContext": async () => {
+      activeDisplayCalls += 1;
+      return JSON.stringify(
+        options.activeDisplayContext ?? {
+          foreground_window: null,
+          cursor: null,
+        },
+      );
     },
     "APasteEngine.queryItems": async (paramsJson: string) => {
       const params = JSON.parse(paramsJson) as {
@@ -381,6 +396,8 @@ function createMockNativeModules(options: {
       initCalls,
       watcherStartCalls,
       foregroundCaptureCalls,
+      activeDisplayCalls,
+      displayMode: settings.display_mode,
       saveS3Calls,
       s3Enabled: s3Cfg.enabled,
       syncNowCalls,
@@ -1036,5 +1053,59 @@ describe("aPaste integrated App shell", () => {
 
     await app.quitRequest();
     expect(app.quit()).toBe(true);
+  });
+
+  test("queries native active display context on drawer open and persists display_mode changes in Settings", async () => {
+    const mock = createMockNativeModules({
+      platform: "windows",
+      clips: makeSampleClips(),
+      activeDisplayContext: {
+        foreground_window: {
+          name: "\\\\.\\DISPLAY2",
+          primary: false,
+          bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+          physical_bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+          scale_factor: 1.0,
+          point: { x: 2400, y: 400 },
+          physical_point: { x: 2400, y: 400 },
+        },
+        cursor: null,
+      },
+    });
+
+    const app = await open("./App.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 800,
+      locale: "zh-CN",
+      modules: mock.modules,
+    });
+
+    await app.waitUntil(() => mock.getState().initCalls === 1);
+
+    // Opening drawer queries active display context in active_window mode
+    await app.reopen();
+    await app.waitUntil(() => app.windowIds().includes("drawer"));
+    expect(mock.getState().activeDisplayCalls).toBe(1);
+
+    // Open Settings and switch display_mode from active_window -> cursor -> primary
+    await app.press("id:drawer-settings-btn");
+    await app.waitUntil(() => app.windowIds().includes("settings"));
+    await app.waitFor("id:settings-display-mode-section");
+    expect(
+      app.accessibility("id:settings-display-active-window")?.selected,
+    ).toBe(true);
+
+    await app.press("id:settings-display-cursor");
+    await app.waitUntil(() => mock.getState().displayMode === "cursor");
+    expect(app.accessibility("id:settings-display-cursor")?.selected).toBe(
+      true,
+    );
+
+    await app.press("id:settings-display-primary");
+    await app.waitUntil(() => mock.getState().displayMode === "primary");
+    expect(app.accessibility("id:settings-display-primary")?.selected).toBe(
+      true,
+    );
   });
 });

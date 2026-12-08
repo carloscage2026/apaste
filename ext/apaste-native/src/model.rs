@@ -206,6 +206,9 @@ pub struct AppSettings {
     /// Whether subtle UI sound effects are enabled.
     #[serde(alias = "soundEffects")]
     pub sound_effects: bool,
+    /// Multi-display placement strategy: `"active_window"`, `"cursor"`, or `"primary"`.
+    #[serde(alias = "displayMode")]
+    pub display_mode: String,
 }
 
 impl Default for AppSettings {
@@ -226,8 +229,59 @@ impl Default for AppSettings {
             launch_at_login: false,
             update_channel: "stable".to_owned(),
             sound_effects: true,
+            display_mode: "active_window".to_owned(),
         }
     }
+}
+
+/// 2D rectangle in screen coordinates (logical points or physical pixels).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeRect {
+    /// Left X coordinate.
+    pub x: f64,
+    /// Top Y coordinate.
+    pub y: f64,
+    /// Rectangle width.
+    pub width: f64,
+    /// Rectangle height.
+    pub height: f64,
+}
+
+/// 2D point in screen coordinates (logical points or physical pixels).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativePoint {
+    /// Horizontal X coordinate.
+    pub x: f64,
+    /// Vertical Y coordinate.
+    pub y: f64,
+}
+
+/// OS-reported monitor hint used to match an active display against `nsh/desktop`'s `displays()`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeDisplayHint {
+    /// OS display/device name if available (e.g. `\\.\DISPLAY2` on Windows).
+    pub name: Option<String>,
+    /// Whether the OS marks this monitor as the primary display.
+    pub primary: bool,
+    /// Monitor bounds in logical points (primary top-left origin, y growing down), when known.
+    pub bounds: Option<NativeRect>,
+    /// Raw physical pixel bounds (Windows `rcMonitor`), for exact mixed-DPI matching.
+    pub physical_bounds: Option<NativeRect>,
+    /// Effective display scale factor (device pixels per logical point), when known.
+    pub scale_factor: Option<f64>,
+    /// Reference point in logical screen coordinates (e.g. cursor or window center).
+    pub point: Option<NativePoint>,
+    /// Reference point in physical pixels (Windows cursor or window center).
+    pub physical_point: Option<NativePoint>,
+}
+
+/// Active display context captured immediately before opening a window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActiveDisplayContext {
+    /// Monitor hosting the active foreground window (excluding desktop shell and own process).
+    pub foreground_window: Option<NativeDisplayHint>,
+    /// Monitor currently hosting the mouse cursor.
+    pub cursor: Option<NativeDisplayHint>,
 }
 
 /// Filter and pagination parameters for querying clipboard history.

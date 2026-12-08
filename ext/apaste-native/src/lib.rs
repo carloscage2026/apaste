@@ -806,6 +806,17 @@ impl APasteEngine {
         .await
     }
 
+    /// Returns JSON-encoded `ActiveDisplayContext` describing the monitors hosting the current
+    /// foreground window and mouse cursor.
+    pub async fn get_active_display_context() -> Result<String, String> {
+        run_blocking(|| {
+            let state = get_or_init_engine()?;
+            let ctx = state.backend.active_display_context();
+            serde_json::to_string(&ctx).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
     /// Deterministically ingests a test/synthetic clip payload JSON without touching the OS clipboard.
     pub async fn ingest_clip(json: String) -> Result<String, String> {
         run_blocking(move || {

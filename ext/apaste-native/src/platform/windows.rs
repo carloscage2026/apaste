@@ -19,7 +19,11 @@ use windows::{
     Win32::{
         Foundation::{
             BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT,
-            WPARAM,
+            POINT, RECT, WPARAM,
+        },
+        Graphics::Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
+            MonitorFromPoint, MonitorFromWindow,
         },
         System::{
             DataExchange::{
@@ -37,6 +41,7 @@ use windows::{
             },
         },
         UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
                 KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU,
@@ -46,12 +51,13 @@ use windows::{
             Shell::{DROPFILES, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK,
-                HWND_MESSAGE, IsWindow, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
-                PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
-                SetForegroundWindow, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-                WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN,
-                WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASS_STYLES, WNDCLASSW,
+                GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+                GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, IsWindow,
+                KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
+                PostMessageW, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
+                SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASS_STYLES, WNDCLASSW,
             },
         },
     },
@@ -60,7 +66,10 @@ use windows::{
 
 use crate::{
     hotkey::{HookVerdict, HotkeyMods, SLOTS, SwallowSet, decide},
-    model::{PasteResult, PermissionStatus},
+    model::{
+        ActiveDisplayContext, NativeDisplayHint, NativePoint, NativeRect, PasteResult,
+        PermissionStatus,
+    },
     platform::{
         CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, HotkeyHookHandle,
         PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle, dib_to_png,
@@ -480,6 +489,13 @@ impl PlatformBackend for WindowsBackend {
             None
         } else {
             Some((hwnd.0 as isize).to_string())
+        }
+    }
+
+    fn active_display_context(&self) -> ActiveDisplayContext {
+        ActiveDisplayContext {
+            foreground_window: read_foreground_window_display_hint(),
+            cursor: read_cursor_display_hint(),
         }
     }
 
@@ -1048,5 +1064,161 @@ fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
                 dwExtraInfo: APASTE_INPUT_MARKER,
             },
         },
+    }
+}
+
+const WIN32_MONITORINFOF_PRIMARY: u32 = 1;
+
+fn is_shell_desktop_window(hwnd: HWND) -> bool {
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+    matches!(
+        class_name.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+fn monitor_hint_from_hmonitor(
+    hmon: HMONITOR,
+    physical_point: Option<NativePoint>,
+) -> Option<NativeDisplayHint> {
+    if hmon.is_invalid() {
+        return None;
+    }
+    let mut info_ex = MONITORINFOEXW::default();
+    info_ex.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe { GetMonitorInfoW(hmon, (&raw mut info_ex).cast::<MONITORINFO>()) }.as_bool();
+    if !ok {
+        return None;
+    }
+
+    let rc = info_ex.monitorInfo.rcMonitor;
+    let phys_w = (rc.right - rc.left) as f64;
+    let phys_h = (rc.bottom - rc.top) as f64;
+    if phys_w <= 0.0 || phys_h <= 0.0 {
+        return None;
+    }
+
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let scale = if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        .is_ok()
+        && dpi_x > 0
+    {
+        (f64::from(dpi_x) / 96.0).max(0.5)
+    } else {
+        1.0
+    };
+
+    let name_len = info_ex
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info_ex.szDevice.len());
+    let name_str = String::from_utf16_lossy(&info_ex.szDevice[..name_len]);
+    let name = if name_str.trim().is_empty() {
+        None
+    } else {
+        Some(name_str)
+    };
+
+    let primary = (info_ex.monitorInfo.dwFlags & WIN32_MONITORINFOF_PRIMARY) != 0;
+    let physical_bounds = NativeRect {
+        x: f64::from(rc.left),
+        y: f64::from(rc.top),
+        width: phys_w,
+        height: phys_h,
+    };
+    let bounds = NativeRect {
+        x: f64::from(rc.left) / scale,
+        y: f64::from(rc.top) / scale,
+        width: phys_w / scale,
+        height: phys_h / scale,
+    };
+    let point = physical_point.as_ref().map(|pt| NativePoint {
+        x: pt.x / scale,
+        y: pt.y / scale,
+    });
+
+    Some(NativeDisplayHint {
+        name,
+        primary,
+        bounds: Some(bounds),
+        physical_bounds: Some(physical_bounds),
+        scale_factor: Some(scale),
+        point,
+        physical_point,
+    })
+}
+
+fn read_cursor_display_hint() -> Option<NativeDisplayHint> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return None;
+    }
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    monitor_hint_from_hmonitor(
+        hmon,
+        Some(NativePoint {
+            x: f64::from(pt.x),
+            y: f64::from(pt.y),
+        }),
+    )
+}
+
+fn read_foreground_window_display_hint() -> Option<NativeDisplayHint> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() || !unsafe { IsWindow(hwnd) }.as_bool() {
+        return None;
+    }
+
+    let mut fg_pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut fg_pid)) };
+    if fg_pid == 0 || fg_pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+
+    if is_shell_desktop_window(hwnd) {
+        return None;
+    }
+
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut rect = RECT::default();
+    let center = if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+    {
+        Some(NativePoint {
+            x: f64::from(rect.left) + f64::from(rect.right - rect.left) / 2.0,
+            y: f64::from(rect.top) + f64::from(rect.bottom - rect.top) / 2.0,
+        })
+    } else {
+        None
+    };
+
+    monitor_hint_from_hmonitor(hmon, center)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_display_context_returns_valid_geometry_when_available() {
+        let backend = WindowsBackend::new();
+        let ctx = backend.active_display_context();
+        if let Some(cursor) = ctx.cursor {
+            if let Some(phys) = cursor.physical_bounds {
+                assert!(phys.width > 0.0);
+                assert!(phys.height > 0.0);
+            }
+            if let Some(scale) = cursor.scale_factor {
+                assert!(scale >= 0.5);
+            }
+        }
     }
 }

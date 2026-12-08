@@ -1,12 +1,17 @@
 export type {
+  ActiveDisplayContext,
   AppSettings,
   CapturedNativeKeyEvent,
   ClipItem,
   ClipMetadata,
   ClipType,
   ClipTypeFilter,
+  DisplayMode,
   IgnoredApp,
   InitInfo,
+  NativeDisplayHint,
+  NativePoint,
+  NativeRect,
   PasteResult,
   PasteStackState,
   PasteStatus,
@@ -28,6 +33,7 @@ export type {
 } from "./types";
 
 export {
+  activeDisplayId,
   activePinboardId,
   assignToPinboard,
   capturedTargetHint,

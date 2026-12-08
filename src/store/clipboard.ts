@@ -36,6 +36,7 @@ const _previewItemId = signal<string | null>(null);
 const _drawerOpen = signal<boolean>(false);
 const _settingsOpen = signal<boolean>(false);
 const _capturedTargetHint = signal<string | null>(null);
+const _activeDisplayId = signal<string | null>(null);
 const _statusMessage = signal<string | null>(null);
 const _errorMessage = signal<string | null>(null);
 const _mediaCache = signal<Record<string, string>>({});
@@ -179,6 +180,11 @@ export function isSettingsOpen(): boolean {
 /** Opaque foreground target window identifier captured when opening the drawer. */
 export function capturedTargetHint(): string | null {
   return _capturedTargetHint();
+}
+
+/** Target display ID resolved when opening the drawer or settings window. */
+export function activeDisplayId(): string | null {
+  return _activeDisplayId();
 }
 
 /** Current transient status/toast message for UI feedback. */
@@ -455,10 +461,16 @@ export function selectPrev(): void {
   _selectedIndex.update((idx) => clampIndex(idx - 1, len));
 }
 
-/** Opens the bottom drawer and optionally records the foreground target window hint. */
-export function openDrawer(targetHint?: string | null): void {
+/** Opens the bottom drawer and optionally records the foreground target window hint and target display ID. */
+export function openDrawer(
+  targetHint?: string | null,
+  displayId?: string | null,
+): void {
   batch(() => {
     _capturedTargetHint.set(targetHint ?? null);
+    if (displayId !== undefined) {
+      _activeDisplayId.set(displayId);
+    }
     _drawerOpen.set(true);
   });
   void syncIfRevisionChanged();
@@ -474,17 +486,25 @@ export function closeDrawer(): void {
 }
 
 /** Toggles the bottom drawer open/closed. */
-export function toggleDrawer(targetHint?: string | null): void {
+export function toggleDrawer(
+  targetHint?: string | null,
+  displayId?: string | null,
+): void {
   if (_drawerOpen()) {
     closeDrawer();
   } else {
-    openDrawer(targetHint);
+    openDrawer(targetHint, displayId);
   }
 }
 
-/** Opens the Settings dialog/window state. */
-export function openSettings(): void {
-  _settingsOpen.set(true);
+/** Opens the Settings dialog/window state, optionally targeting a specific display ID. */
+export function openSettings(displayId?: string | null): void {
+  batch(() => {
+    if (displayId !== undefined) {
+      _activeDisplayId.set(displayId);
+    }
+    _settingsOpen.set(true);
+  });
 }
 
 /** Closes the Settings dialog/window state. */

@@ -4,7 +4,7 @@ use std::{path::Path, sync::Arc};
 
 use thiserror::Error;
 
-use crate::model::{IgnoredApp, PasteResult, PermissionStatus};
+use crate::model::{ActiveDisplayContext, IgnoredApp, PasteResult, PermissionStatus};
 
 pub mod keycodes;
 
@@ -94,6 +94,9 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Captures an opaque token identifying the current foreground target window/app.
     fn capture_foreground_target(&self) -> Option<String>;
+
+    /// Returns monitor hints for the current foreground window and mouse cursor.
+    fn active_display_context(&self) -> ActiveDisplayContext;
 
     /// Reads the current system clipboard contents and privacy markers.
     fn read_clipboard(&self) -> Result<Option<ClipboardSnapshot>, PlatformError>;
@@ -427,6 +430,10 @@ impl PlatformBackend for FallbackBackend {
 
     fn capture_foreground_target(&self) -> Option<String> {
         None
+    }
+
+    fn active_display_context(&self) -> ActiveDisplayContext {
+        ActiveDisplayContext::default()
     }
 
     fn read_clipboard(&self) -> Result<Option<ClipboardSnapshot>, PlatformError> {

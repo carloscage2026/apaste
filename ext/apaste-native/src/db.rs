@@ -883,6 +883,12 @@ impl Database {
             "beta" => "beta".to_owned(),
             _ => "stable".to_owned(),
         };
+        normalized.display_mode = match normalized.display_mode.trim().to_ascii_lowercase().as_str()
+        {
+            "cursor" => "cursor".to_owned(),
+            "primary" => "primary".to_owned(),
+            _ => "active_window".to_owned(),
+        };
         if normalized.hotkey.trim().is_empty() {
             normalized.hotkey = AppSettings::default().hotkey;
         }
@@ -2113,5 +2119,38 @@ mod tests {
         assert!(pb_tombstones[0].deleted_at.is_some());
         assert!(db_b.apply_remote_pinboard(&pb_tombstones[0]).unwrap());
         assert!(db_b.list_pinboards().unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_display_mode_defaults_and_normalizes() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Default setting is active_window
+        let initial = db.get_settings().unwrap();
+        assert_eq!(initial.display_mode, "active_window");
+
+        // Legacy JSON without display_mode deserializes cleanly to active_window
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"theme":"dark","max_items":250}"#).unwrap();
+        assert_eq!(legacy.display_mode, "active_window");
+        assert_eq!(legacy.theme, "dark");
+
+        // Valid modes persist as-is (trimmed & lowercased)
+        let mut cursor_cfg = initial.clone();
+        cursor_cfg.display_mode = " Cursor ".to_owned();
+        let saved_cursor = db.save_settings(&cursor_cfg).unwrap();
+        assert_eq!(saved_cursor.display_mode, "cursor");
+        assert_eq!(db.get_settings().unwrap().display_mode, "cursor");
+
+        let mut primary_cfg = saved_cursor.clone();
+        primary_cfg.display_mode = "PRIMARY".to_owned();
+        let saved_primary = db.save_settings(&primary_cfg).unwrap();
+        assert_eq!(saved_primary.display_mode, "primary");
+
+        // Invalid mode falls back safely to active_window
+        let mut invalid_cfg = saved_primary;
+        invalid_cfg.display_mode = "unknown_mode".to_owned();
+        let saved_invalid = db.save_settings(&invalid_cfg).unwrap();
+        assert_eq!(saved_invalid.display_mode, "active_window");
     }
 }

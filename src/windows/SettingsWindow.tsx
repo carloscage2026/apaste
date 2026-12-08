@@ -14,6 +14,7 @@ import type { JSX } from "nsh";
 import { Application, Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
+  activeDisplayId,
   addIgnoredApp,
   appSettings,
   clearError,
@@ -50,6 +51,7 @@ import {
   updateState,
 } from "../store";
 import type {
+  DisplayMode,
   Pinboard,
   S3Config,
   SaveS3ConfigInput,
@@ -245,6 +247,31 @@ const THEME_OPTIONS: ReadonlyArray<{
   },
 ];
 
+const DISPLAY_MODE_OPTIONS: ReadonlyArray<{
+  value: DisplayMode;
+  labelKey:
+    | "settings.displayModeActiveWindow"
+    | "settings.displayModeCursor"
+    | "settings.displayModePrimary";
+  testID: string;
+}> = [
+  {
+    value: "active_window",
+    labelKey: "settings.displayModeActiveWindow",
+    testID: "settings-display-active-window",
+  },
+  {
+    value: "cursor",
+    labelKey: "settings.displayModeCursor",
+    testID: "settings-display-cursor",
+  },
+  {
+    value: "primary",
+    labelKey: "settings.displayModePrimary",
+    testID: "settings-display-primary",
+  },
+];
+
 const CHANNEL_OPTIONS: ReadonlyArray<{
   value: UpdateChannel;
   labelKey: "settings.channelStable" | "settings.channelBeta";
@@ -331,6 +358,7 @@ function GeneralSettingsTab(props: {
   launchAtLoginChecked: () => boolean;
   onToggleLaunchAtLogin: (enabled: boolean) => void;
   onSelectTheme: (theme: ThemePreference) => void;
+  onSelectDisplayMode: (mode: DisplayMode) => void;
   windowFocused?: boolean;
   captureAdapter?: ShortcutCaptureAdapter;
 }) {
@@ -498,6 +526,27 @@ function GeneralSettingsTab(props: {
             )}
           </Each>
         </View>
+      </SettingsSection>
+
+      <SettingsSection testID="settings-display-mode-section">
+        <Text class="text-xs font-medium text-foreground select-none">
+          {t("settings.displayMode")}
+        </Text>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Each of={DISPLAY_MODE_OPTIONS} key={(opt) => opt.value}>
+            {(opt) => (
+              <Chip
+                testID={opt().testID}
+                label={t(opt().labelKey)}
+                selected={appSettings().display_mode === opt().value}
+                onPress={() => props.onSelectDisplayMode(opt().value)}
+              />
+            )}
+          </Each>
+        </View>
+        <Text class="text-xs text-muted-foreground select-none">
+          {t("settings.displayModeDesc")}
+        </Text>
       </SettingsSection>
     </View>
   );
@@ -1646,6 +1695,9 @@ export function SettingsContent(props: SettingsContentProps) {
               void handleToggleLaunchAtLogin(enabled)
             }
             onSelectTheme={(theme) => void handleThemeChange(theme)}
+            onSelectDisplayMode={(mode) =>
+              void updateSettings({ display_mode: mode })
+            }
             windowFocused={props.windowFocused}
             captureAdapter={props.captureAdapter ?? nativeShortcutCaptureAdapter}
           />
@@ -1731,6 +1783,7 @@ export function SettingsWindow(props: SettingsWindowProps = {}) {
           closeSettings();
         }
       }}
+      display={activeDisplayId() ?? undefined}
       defaultSize={{ width: 660, height: 540 }}
       defaultPosition="center"
       resizable={false}

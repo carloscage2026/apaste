@@ -24,7 +24,10 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString, NSURL};
 
 use crate::{
-    model::{PasteResult, PermissionStatus},
+    model::{
+        ActiveDisplayContext, NativeDisplayHint, NativePoint, NativeRect, PasteResult,
+        PermissionStatus,
+    },
     platform::{
         CapturedKeyEvent, CapturedKeyModifiers, ClipboardSnapshot, ClipboardWritePayload,
         HotkeyHookHandle, PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
@@ -294,6 +297,13 @@ impl PlatformBackend for MacOsBackend {
         let app = workspace.frontmostApplication()?;
         let pid = app.processIdentifier();
         if pid > 0 { Some(pid.to_string()) } else { None }
+    }
+
+    fn active_display_context(&self) -> ActiveDisplayContext {
+        ActiveDisplayContext {
+            foreground_window: read_macos_foreground_window_display_hint(),
+            cursor: read_macos_cursor_display_hint(),
+        }
     }
 
     fn read_clipboard(&self) -> Result<Option<ClipboardSnapshot>, PlatformError> {
@@ -684,4 +694,158 @@ fn extract_app_icon_png(app: &NSRunningApplication) -> Option<Vec<u8>> {
         .write_to(&mut cursor, image::ImageFormat::Png)
         .ok()?;
     Some(cursor.into_inner())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CgPointFfi {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CgSizeFfi {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CgRectFfi {
+    origin: CgPointFfi,
+    size: CgSizeFfi,
+}
+
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CgPointFfi;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *mut c_void;
+    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CgRectFfi) -> bool;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
+}
+
+fn cf_dict_i64(dict: *const c_void, key: &str) -> Option<i64> {
+    let ns_key = NSString::from_str(key);
+    let key_ptr = Retained::as_ptr(&ns_key).cast::<c_void>();
+    let val_ptr = unsafe { CFDictionaryGetValue(dict, key_ptr) };
+    if val_ptr.is_null() {
+        return None;
+    }
+    let mut out: i64 = 0;
+    let ok = unsafe {
+        CFNumberGetValue(
+            val_ptr,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&raw mut out).cast::<c_void>(),
+        )
+    };
+    if ok { Some(out) } else { None }
+}
+
+fn read_macos_cursor_display_hint() -> Option<NativeDisplayHint> {
+    let event = unsafe { CGEventCreate(std::ptr::null()) };
+    if event.is_null() {
+        return None;
+    }
+    let loc = unsafe { CGEventGetLocation(event) };
+    unsafe { CFRelease(event) };
+
+    if !loc.x.is_finite() || !loc.y.is_finite() {
+        return None;
+    }
+
+    Some(NativeDisplayHint {
+        name: None,
+        primary: false,
+        bounds: None,
+        physical_bounds: None,
+        scale_factor: None,
+        point: Some(NativePoint { x: loc.x, y: loc.y }),
+        physical_point: None,
+    })
+}
+
+fn read_macos_foreground_window_display_hint() -> Option<NativeDisplayHint> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let front_pid = app.processIdentifier();
+    let own_pid = std::process::id() as i32;
+    if front_pid <= 0 || front_pid == own_pid {
+        return None;
+    }
+
+    let list = unsafe {
+        CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        )
+    };
+    if list.is_null() {
+        return None;
+    }
+
+    let bounds_key = NSString::from_str("kCGWindowBounds");
+    let bounds_key_ptr = Retained::as_ptr(&bounds_key).cast::<c_void>();
+
+    let mut result: Option<NativeDisplayHint> = None;
+    let count = unsafe { CFArrayGetCount(list) };
+    for idx in 0..count {
+        let dict = unsafe { CFArrayGetValueAtIndex(list, idx) };
+        if dict.is_null() {
+            continue;
+        }
+        let owner_pid = cf_dict_i64(dict, "kCGWindowOwnerPID").unwrap_or(-1);
+        if owner_pid != i64::from(front_pid) {
+            continue;
+        }
+        let layer = cf_dict_i64(dict, "kCGWindowLayer").unwrap_or(-1);
+        if layer != 0 {
+            continue;
+        }
+        let bounds_dict = unsafe { CFDictionaryGetValue(dict, bounds_key_ptr) };
+        if bounds_dict.is_null() {
+            continue;
+        }
+        let mut rect = CgRectFfi::default();
+        if unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) }
+            && rect.size.width > 1.0
+            && rect.size.height > 1.0
+        {
+            let center = NativePoint {
+                x: rect.origin.x + rect.size.width / 2.0,
+                y: rect.origin.y + rect.size.height / 2.0,
+            };
+            result = Some(NativeDisplayHint {
+                name: None,
+                primary: false,
+                bounds: Some(NativeRect {
+                    x: rect.origin.x,
+                    y: rect.origin.y,
+                    width: rect.size.width,
+                    height: rect.size.height,
+                }),
+                physical_bounds: None,
+                scale_factor: None,
+                point: Some(center),
+                physical_point: None,
+            });
+            break;
+        }
+    }
+
+    unsafe { CFRelease(list) };
+    result
 }

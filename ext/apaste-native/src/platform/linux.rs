@@ -18,7 +18,7 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 
 use crate::{
     classifier::sha256_hex,
-    model::{PasteResult, PermissionStatus},
+    model::{ActiveDisplayContext, PasteResult, PermissionStatus},
     platform::{
         CapturedKeyEvent, ClipboardSnapshot, ClipboardWritePayload, HotkeyHookHandle,
         PlatformBackend, PlatformError, ShortcutCaptureHandle, WatcherHandle,
@@ -77,6 +77,10 @@ impl PlatformBackend for LinuxBackend {
 
     fn capture_foreground_target(&self) -> Option<String> {
         None
+    }
+
+    fn active_display_context(&self) -> ActiveDisplayContext {
+        ActiveDisplayContext::default()
     }
 
     fn read_clipboard(&self) -> Result<Option<ClipboardSnapshot>, PlatformError> {

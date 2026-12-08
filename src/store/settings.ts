@@ -3,6 +3,7 @@ import { APasteEngine } from "apaste-native";
 import type {
   AppSettings,
   CapturedNativeKeyEvent,
+  DisplayMode,
   IgnoredApp,
   PermissionStatus,
   ShortcutRegistrationStatus,
@@ -30,6 +31,7 @@ function createDefaultSettings(): AppSettings {
     launch_at_login: false,
     update_channel: "stable",
     sound_effects: true,
+    display_mode: "active_window",
   };
 }
 
@@ -80,6 +82,15 @@ function normalizeChannel(value: unknown): UpdateChannel {
   return "stable";
 }
 
+function normalizeDisplayMode(value: unknown): DisplayMode {
+  if (typeof value === "string") {
+    const lower = value.trim().toLowerCase();
+    if (lower === "cursor") return "cursor";
+    if (lower === "primary") return "primary";
+  }
+  return "active_window";
+}
+
 function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
   const defaults = createDefaultSettings();
   const retentionDays =
@@ -118,6 +129,7 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
       typeof raw.sound_effects === "boolean"
         ? raw.sound_effects
         : defaults.sound_effects,
+    display_mode: normalizeDisplayMode(raw.display_mode),
   };
 }
 

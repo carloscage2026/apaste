@@ -1,4 +1,4 @@
-import { cleanup, effect, Image, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, Image, signal, Text, View } from "nsh";
 import type { Bounds, InputRef } from "nsh";
 import {
   displays,
@@ -15,6 +15,7 @@ import {
   QuickPreview,
 } from "../components";
 import {
+  activeDisplayId,
   closeDrawer,
   errorMessage,
   isDrawerOpen,
@@ -23,9 +24,13 @@ import {
   statusMessage,
 } from "../store";
 import { Button } from "../ui";
+import {
+  computeDrawerBoundsForDisplay,
+  DRAWER_HEIGHT,
+  resolveDrawerDisplay,
+} from "./displayPlacement";
 
-/** Fixed height in points for the Paste-style bottom floating drawer. */
-export const DRAWER_HEIGHT = 340;
+export { DRAWER_HEIGHT };
 
 const DISMISS_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 6 6 18'/%3E%3Cpath d='m6 6 12 12'/%3E%3C/svg%3E";
@@ -34,43 +39,39 @@ const DISMISS_ICON_SVG =
  * Computes full-width bottom-docked screen bounds using the active or primary
  * display's `visibleBounds` so the drawer never overlaps the taskbar or Dock.
  */
-export function computeDrawerBounds(allDisplays: readonly Display[]): Bounds {
-  const activeDisplay = focusedWindow()?.state()?.display ?? null;
-  const target =
-    activeDisplay ?? allDisplays.find((d) => d.primary) ?? allDisplays[0];
-
-  if (!target) {
-    return {
-      origin: { x: 0, y: 560 },
-      size: { width: 1200, height: DRAWER_HEIGHT },
-    };
-  }
-
-  const vb = target.visibleBounds;
-  const width = Math.max(320, Math.round(vb.size.width));
-  const height = Math.min(
-    DRAWER_HEIGHT,
-    Math.max(240, Math.round(vb.size.height)),
+export function computeDrawerBounds(
+  allDisplays: readonly Display[],
+  preferredDisplayId?: string | null,
+): Bounds {
+  const target = resolveDrawerDisplay(
+    allDisplays,
+    preferredDisplayId,
+    focusedWindow()?.state()?.display ?? null,
   );
-  const x = Math.round(vb.origin.x);
-  const y = Math.round(vb.origin.y + Math.max(0, vb.size.height - height));
-
-  return {
-    origin: { x, y },
-    size: { width, height },
-  };
+  return computeDrawerBoundsForDisplay(target);
 }
 
 /**
  * Paste-style bottom floating clipboard history drawer window (`340` pt tall,
- * spanning the active/primary display's visible width).
+ * spanning the active/target display's visible width).
  */
 export function DrawerWindow() {
   const windowRef = signal<WindowRef | undefined>(undefined);
   let searchInputRef: InputRef | undefined;
   const pinboardDialogOpen = signal(false);
 
-  const initialBounds = untracked(() => computeDrawerBounds(displays()));
+  const targetPlacement = computed(() => {
+    const all = displays();
+    const target = resolveDrawerDisplay(
+      all,
+      activeDisplayId(),
+      focusedWindow()?.state()?.display ?? null,
+    );
+    return {
+      displayId: target?.id,
+      bounds: computeDrawerBoundsForDisplay(target),
+    };
+  });
 
   effect(() => {
     const win = windowRef();
@@ -78,7 +79,7 @@ export function DrawerWindow() {
       pinboardDialogOpen.set(false);
       return;
     }
-    const bounds = computeDrawerBounds(displays());
+    const { bounds } = targetPlacement();
     win?.setBounds({
       origin: bounds.origin,
       size: bounds.size,
@@ -123,8 +124,9 @@ export function DrawerWindow() {
       closeOnBlur
       closeOnEscape={!isPreviewOpen() && !pinboardDialogOpen()}
       taskbar={false}
-      defaultSize={initialBounds.size}
-      defaultPosition={initialBounds.origin}
+      display={targetPlacement().displayId}
+      defaultSize={targetPlacement().bounds.size}
+      defaultPosition={targetPlacement().bounds.origin}
     >
       <View
         testID="drawer-window-root"

@@ -1,6 +1,9 @@
 import { cleanup, computed, effect, mount, setColorScheme } from "nsh";
+import type { Bounds } from "nsh";
 import {
   Application,
+  displays,
+  focusedWindow,
   GlobalShortcut,
   isAvailable,
   Tray,
@@ -33,6 +36,10 @@ import {
 import type { NativeHotkeyId } from "./src/store";
 import { DrawerWindow } from "./src/windows/DrawerWindow";
 import { SettingsWindow } from "./src/windows/SettingsWindow";
+import {
+  parseActiveDisplayContext,
+  resolveTargetDisplay,
+} from "./src/windows/displayPlacement";
 
 const REVISION_POLL_MS = 300;
 
@@ -92,24 +99,73 @@ export function App() {
     cleanup(() => clearInterval(timer));
   });
 
-  async function captureTargetAndOpenDrawer(): Promise<void> {
-    let targetHint: string | null = null;
-    try {
-      targetHint = await APasteEngine.captureForegroundTarget();
-    } catch {
-      targetHint = null;
+  async function resolveDisplayIdForOpen(
+    trayBounds?: Bounds | null,
+  ): Promise<string | null> {
+    const allDisplays = displays();
+    if (allDisplays.length === 0) {
+      return null;
     }
+
+    const mode = appSettings().display_mode;
+    if (mode === "primary") {
+      return resolveTargetDisplay(allDisplays, { mode })?.id ?? null;
+    }
+
+    if (trayBounds) {
+      const fromTray = resolveTargetDisplay(allDisplays, {
+        mode,
+        trayBounds,
+      });
+      if (fromTray) {
+        return fromTray.id;
+      }
+    }
+
+    let context = null;
+    if (typeof APasteEngine.getActiveDisplayContext === "function") {
+      try {
+        const raw = await APasteEngine.getActiveDisplayContext();
+        context = parseActiveDisplayContext(raw);
+      } catch {
+        context = null;
+      }
+    }
+
+    return (
+      resolveTargetDisplay(allDisplays, {
+        mode,
+        context,
+        focusedDisplay: focusedWindow()?.state()?.display ?? null,
+      })?.id ?? null
+    );
+  }
+
+  async function captureTargetAndOpenDrawer(
+    trayBounds?: Bounds | null,
+  ): Promise<void> {
+    const [targetHint, displayId] = await Promise.all([
+      APasteEngine.captureForegroundTarget().catch(() => null),
+      resolveDisplayIdForOpen(trayBounds).catch(() => null),
+    ]);
     if (!disposed) {
-      openDrawer(targetHint);
+      openDrawer(targetHint, displayId);
     }
   }
 
-  async function handleToggleDrawer(): Promise<void> {
+  async function handleToggleDrawer(trayBounds?: Bounds | null): Promise<void> {
     if (isDrawerOpen()) {
       closeDrawer();
       return;
     }
-    await captureTargetAndOpenDrawer();
+    await captureTargetAndOpenDrawer(trayBounds);
+  }
+
+  async function handleOpenSettingsFromTray(): Promise<void> {
+    const displayId = await resolveDisplayIdForOpen().catch(() => null);
+    if (!disposed) {
+      openSettings(displayId);
+    }
   }
 
   async function handleStackHotkey(): Promise<void> {
@@ -136,8 +192,8 @@ export function App() {
       Tray.set({
         icon: trayIcon,
         tooltip: t("app.name"),
-        onClick: () => {
-          void handleToggleDrawer();
+        onClick: (event) => {
+          void handleToggleDrawer(event?.bounds ?? null);
         },
         menu: [
           {
@@ -162,13 +218,13 @@ export function App() {
           {
             label: t("common.settings"),
             onSelect: () => {
-              openSettings();
+              void handleOpenSettingsFromTray();
             },
           },
           {
             label: t("settings.checkUpdates"),
             onSelect: () => {
-              openSettings();
+              void handleOpenSettingsFromTray();
               void checkAppUpdate();
             },
           },

@@ -90,6 +90,40 @@ export interface IgnoredApp {
   created_at: number;
 }
 
+/** Multi-display placement strategy for opening the drawer and settings window. */
+export type DisplayMode = "active_window" | "cursor" | "primary";
+
+/** 2D rectangle reported by the native OS backend. */
+export interface NativeRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** 2D screen coordinate reported by the native OS backend. */
+export interface NativePoint {
+  x: number;
+  y: number;
+}
+
+/** OS-reported monitor hint used to match against `nsh/desktop`'s `displays()`. */
+export interface NativeDisplayHint {
+  name: string | null;
+  primary: boolean;
+  bounds: NativeRect | null;
+  physical_bounds: NativeRect | null;
+  scale_factor: number | null;
+  point: NativePoint | null;
+  physical_point: NativePoint | null;
+}
+
+/** Active display context captured right before opening a window. */
+export interface ActiveDisplayContext {
+  foreground_window: NativeDisplayHint | null;
+  cursor: NativeDisplayHint | null;
+}
+
 /** Persistent user preferences stored by the native engine. */
 export interface AppSettings {
   hotkey: string;
@@ -102,6 +136,7 @@ export interface AppSettings {
   launch_at_login: boolean;
   update_channel: UpdateChannel;
   sound_effects: boolean;
+  display_mode: DisplayMode;
 }
 
 /** Filter and pagination parameters sent to `APasteEngine.queryItems`. */
