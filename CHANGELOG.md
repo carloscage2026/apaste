@@ -8,6 +8,26 @@
 
 ## [Unreleased]
 
+## [0.1.2-beta.2] - 2026-12-08
+
+> **Beta 预发布**：新增多显示器支持（含 Windows 混合 DPI 适配），并修复抽屉呼出后点击屏幕其他位置不自动收起的问题。请在 Windows 多屏环境下重点验证：
+> 在副屏应用中按快捷键或点击副屏托盘图标时，抽屉准确贴底显示在目标显示器且不遮挡任务栏；设置页支持切换「跟随焦点窗口 / 跟随鼠标 / 仅主显示器」；
+> 呼出抽屉后点击其他应用、桌面空白处、任务栏或副屏时抽屉立即收起，点击托盘收起不会闪回重开。
+
+### 新增（Added）
+
+- **多显示器与混合 DPI 定位支持**：
+  - 原生引擎新增 `APasteEngine.getActiveDisplayContext()`（Windows 基于 Win32 `GetMonitorInfoW` + `GetDpiForMonitor` 采集物理/逻辑几何，macOS 基于 CoreGraphics 采集光标与前台窗口位置），修复此前因 `focusedWindow()` 仅识别本应用窗口而始终回退主屏的问题。
+  - 在「设置 -> 通用」新增「显示位置」选项：支持 **跟随焦点窗口**（默认，获取不到时自动回退到鼠标所在屏）、**跟随鼠标**、**仅主显示器**。
+  - 托盘图标点击跟随 `TrayClickEvent.bounds` 所在显示器，设置窗口从抽屉或托盘打开时同步在当前活动显示器居中显示。
+
+### 修复（Fixed）
+
+- **呼出抽屉后点击屏幕其他位置不自动收起**：
+  - Windows 下呼出抽屉时新增 `APasteEngine.activateDrawerWindow()`（通过 `AttachThreadInput` + `SetForegroundWindow` 绕过后台热键轮询触发的前台锁），并结合 `closeOnBlur` + `onFocusChange` 双保险，确保呼出即获焦且失焦立即收起。
+  - 新增仅在抽屉打开期间运行的 Windows `WH_MOUSE_LL` 外部点击监听（不吞咽鼠标事件、关闭即卸载），确保在提权窗口、桌面与任务栏等场景下点击外部也能可靠收起。
+  - 为托盘点击新增 250ms 外部收起防抖，避免点击托盘收起抽屉后松手瞬间又重新弹出。
+
 ## [0.1.2-beta.1] - 2026-12-08
 
 > **Beta 预发布**：新增 Windows 键组合快捷键与应用图标，请在 Windows 上重点验证：

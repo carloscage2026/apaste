@@ -1,7 +1,7 @@
 {
   "name": "aPaste",
   "id": "dev.apaste.app",
-  "version": "0.1.2-beta.1",
+  "version": "0.1.2-beta.2",
   "build": 1,
   "singleInstance": true,
   "icon": {
