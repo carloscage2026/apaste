@@ -133,7 +133,7 @@ rsvg-convert -w 2048 -h 2048 assets/app-icon.svg \
 
 - 裁剪参数 `1792x1792+128+128` 对应 SVG 中圆角方块占 128 单位画布的 8–120 范围；改动 SVG 外框尺寸时需同步调整。
 - 嵌入 Windows `aPaste.exe` 的图标只能由 Windows 主机上的 `nsh package --target windows` 生成（release 工作流本来就跑在 `windows-latest`），在 macOS 上打 Windows 包不会嵌入图标。
-- 托盘图标 `assets/tray-icon.svg` 独立使用（`App.tsx` 的 `Tray.set`），不受 `icon` 影响。
+- 系统托盘图标（`App.tsx` 的 `Tray.set`）直接复用 `assets/icon.png`，与应用图标保持一致。
 
 ---
 

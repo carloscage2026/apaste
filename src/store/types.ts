@@ -49,6 +49,7 @@ export interface ClipItem {
   content_hash: string;
   item_type: ClipType;
   title: string;
+  custom_title: string | null;
   plain_text: string | null;
   rich_content: string | null;
   blob_path: string | null;
@@ -61,6 +62,7 @@ export interface ClipItem {
   is_pinned: boolean;
   use_count: number;
   created_at: number;
+  captured_at: number;
   updated_at: number;
   last_used_at: number | null;
   deleted_at: number | null;

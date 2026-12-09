@@ -27,10 +27,16 @@ import { ClipCard } from "./ClipCard";
 
 /** Props for {@link CardStrip}. */
 export interface CardStripProps {
-  /** Prevents Escape from closing the drawer when another modal (e.g. PinboardDialog) is open. */
+  /** Prevents Escape and card shortcuts from firing when a modal dialog is open. */
   suppressEscape?: boolean;
   /** Optional handler invoked when `mod+f` is pressed to focus the drawer search input. */
   onFocusSearch?: () => void;
+  /** Clip ID currently undergoing inline title editing inside its card header. */
+  editingClipId?: string | null;
+  /** Optional handler invoked to enter inline rename mode for a clip (button, context menu, or `F2`). */
+  onStartRenameClip?: (clipId: string) => void;
+  /** Optional handler invoked to exit inline rename mode. */
+  onEndRenameClip?: () => void;
   /** Identifier for UI tests (`id:<testID>`). */
   testID?: string;
 }
@@ -63,11 +69,34 @@ export function CardStrip(props: CardStripProps) {
     ? ({ scope: "window" } as const)
     : undefined;
 
-  keymap.bind("left", () => selectPrev(), windowScopeOptions);
-  keymap.bind("right", () => selectNext(), windowScopeOptions);
+  const isInlineEditing = () => Boolean(props.editingClipId);
+
+  keymap.bind(
+    "left",
+    () => {
+      if (props.suppressEscape || isInlineEditing()) {
+        return;
+      }
+      selectPrev();
+    },
+    { ...windowScopeOptions, when: "notEditing" },
+  );
+  keymap.bind(
+    "right",
+    () => {
+      if (props.suppressEscape || isInlineEditing()) {
+        return;
+      }
+      selectNext();
+    },
+    { ...windowScopeOptions, when: "notEditing" },
+  );
   keymap.bind(
     "enter",
     () => {
+      if (props.suppressEscape || isInlineEditing()) {
+        return;
+      }
       void pasteSelected();
     },
     { ...windowScopeOptions, when: "always", overFocused: "pointer" },
@@ -75,6 +104,9 @@ export function CardStrip(props: CardStripProps) {
   keymap.bind(
     "shift+enter",
     () => {
+      if (props.suppressEscape || isInlineEditing()) {
+        return;
+      }
       void pasteSelected({ plainTextOnly: true });
     },
     { ...windowScopeOptions, when: "always", overFocused: "pointer" },
@@ -82,14 +114,32 @@ export function CardStrip(props: CardStripProps) {
   keymap.bind(
     "space",
     () => {
+      if (props.suppressEscape || isInlineEditing()) {
+        return;
+      }
       togglePreview();
     },
     { ...windowScopeOptions, when: "notEditing", overFocused: "pointer" },
   );
   keymap.bind(
+    "f2",
+    () => {
+      if (props.suppressEscape || isInlineEditing() || isPreviewOpen()) {
+        return;
+      }
+      const clip = selectedClip();
+      if (clip) {
+        props.onStartRenameClip?.(clip.id);
+      }
+    },
+    { ...windowScopeOptions, when: "notEditing" },
+  );
+  keymap.bind(
     "escape",
     () => {
-      if (isPreviewOpen()) {
+      if (isInlineEditing()) {
+        props.onEndRenameClip?.();
+      } else if (isPreviewOpen()) {
         closePreview();
       } else if (!props.suppressEscape) {
         closeDrawer();
@@ -100,6 +150,9 @@ export function CardStrip(props: CardStripProps) {
   keymap.bind(
     "backspace",
     () => {
+      if (props.suppressEscape || isInlineEditing() || isPreviewOpen()) {
+        return;
+      }
       const clip = selectedClip();
       if (clip) {
         void deleteClip(clip.id);
@@ -110,6 +163,9 @@ export function CardStrip(props: CardStripProps) {
   keymap.bind(
     "delete",
     () => {
+      if (props.suppressEscape || isInlineEditing() || isPreviewOpen()) {
+        return;
+      }
       const clip = selectedClip();
       if (clip) {
         void deleteClip(clip.id);
@@ -185,6 +241,13 @@ export function CardStrip(props: CardStripProps) {
               onSelect={(idx) => selectIndex(idx)}
               onPaste={(clipId, opts) => void pasteClip(clipId, opts)}
               onPreview={(clipId) => openPreview(clipId)}
+              isEditingTitle={props.editingClipId === item().id}
+              onStartRename={
+                props.onStartRenameClip
+                  ? (clipId) => props.onStartRenameClip?.(clipId)
+                  : undefined
+              }
+              onEndRename={() => props.onEndRenameClip?.()}
             />
           )}
         </List>

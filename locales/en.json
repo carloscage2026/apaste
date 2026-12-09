@@ -21,7 +21,7 @@
     "syncNow": "Sync Now"
   },
   "drawer": {
-    "searchPlaceholder": "Search clips, apps, URLs...",
+    "searchPlaceholder": "Search names, clips, apps, URLs...",
     "allTypes": "All Types",
     "emptyTitle": "Your clipboard history is empty",
     "emptyDescription": "Copy text, links, images, files, or colors to see them here.",
@@ -30,6 +30,14 @@
     "historyTab": "Clipboard History",
     "addPinboard": "New Pinboard",
     "newPinboardTitle": "Create Pinboard",
+    "editPinboardTitle": "Edit Pinboard",
+    "editPinboard": "Edit Pinboard",
+    "savePinboard": "Save",
+    "deletePinboard": "Delete Pinboard",
+    "deletePinboardTitle": "Delete Pinboard",
+    "deletePinboardConfirm": "Delete pinboard \"%{name}\"? Clips inside will remain in your clipboard history.",
+    "movePinboardLeft": "Move Left",
+    "movePinboardRight": "Move Right",
     "newPinboardPlaceholder": "Pinboard name...",
     "pasteStackToggle": "Paste Stack",
     "openSettings": "Settings"
@@ -55,6 +63,10 @@
     "removeFromPinboard": "Remove from Pinboard",
     "preview": "Quick Preview",
     "rename": "Rename",
+    "renameTitle": "Name Clip",
+    "renamePlaceholder": "Enter a searchable custom name...",
+    "renameClear": "Clear Name",
+    "renameSave": "Save Name",
     "delete": "Delete",
     "chars": "%{count} chars",
     "lines": "%{count} lines",
@@ -191,6 +203,8 @@
     "accessibilityFallback": "Copied to clipboard — grant Accessibility permission for direct paste",
     "stackPasted": "Pasted next item from stack",
     "stackEmpty": "Paste Stack is empty",
-    "historyCleared": "Cleared %{count} clips"
+    "historyCleared": "Cleared %{count} clips",
+    "renamed": "Clip name saved",
+    "nameCleared": "Clip name cleared"
   }
 }

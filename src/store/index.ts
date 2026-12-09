@@ -70,6 +70,7 @@ export {
   refreshPinboards,
   removeFromPinboard,
   renameClip,
+  reorderPinboards,
   searchQuery,
   selectIndex,
   selectNext,

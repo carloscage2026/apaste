@@ -1,4 +1,4 @@
-import { effect, Image, locale, platform, Text, View } from "nsh";
+import { effect, Image, locale, platform, signal, Text, View } from "nsh";
 import { ContextMenu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
 import { t } from "nsh/i18n";
 import type { ClipItem } from "../store";
@@ -13,10 +13,11 @@ import {
   pinboards,
   pushToPasteStack,
   removeFromPinboard,
+  renameClip,
   selectIndex,
   togglePinClip,
 } from "../store";
-import { Badge, Button } from "../ui";
+import { Badge, Button, Input } from "../ui";
 import {
   basenameFromPath,
   formatByteSize,
@@ -29,6 +30,12 @@ const PIN_ICON_SVG =
 
 const EYE_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E";
+
+const PENCIL_ICON_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z'/%3E%3C/svg%3E";
+
+const TRASH_ICON_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h18'/%3E%3Cpath d='M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6'/%3E%3Cpath d='M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'/%3E%3C/svg%3E";
 
 const LINK_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71'/%3E%3Cpath d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'/%3E%3C/svg%3E";
@@ -53,6 +60,14 @@ export interface ClipCardProps {
   onPaste?: (clipId: string, options?: { plainTextOnly?: boolean }) => void;
   /** Invoked when the user opens Quick Preview for this clip. */
   onPreview?: (clipId: string) => void;
+  /** Whether this card's header title is currently in inline rename mode. */
+  isEditingTitle?: boolean;
+  /** Invoked when the user triggers inline renaming for this clip. */
+  onStartRename?: (clipId: string) => void;
+  /** Invoked when inline renaming finishes (saved or cancelled). */
+  onEndRename?: () => void;
+  /** Invoked when the user deletes this clip from the card footer or context menu. */
+  onDelete?: (clipId: string) => void;
   /** Identifier for UI tests (`id:<testID>`). */
   testID?: string;
 }
@@ -68,9 +83,50 @@ function quickShortcutLabel(index: number): string {
  */
 export function ClipCard(props: ClipCardProps) {
   let lastPressAt = 0;
+  let renameCommitted = false;
+  const renameDraft = signal("");
+  const savingRename = signal(false);
 
   const thumbPath = () => props.clip.thumb_path ?? props.clip.blob_path;
   const imageDataUrl = () => getMediaDataUrl(thumbPath());
+
+  effect(() => {
+    if (props.isEditingTitle) {
+      renameDraft.set(props.clip.custom_title ?? "");
+      renameCommitted = false;
+      savingRename.set(false);
+    }
+  });
+
+  async function commitInlineRename() {
+    if (renameCommitted || savingRename()) {
+      return;
+    }
+    renameCommitted = true;
+    savingRename.set(true);
+    try {
+      await renameClip(props.clip.id, renameDraft());
+    } finally {
+      savingRename.set(false);
+      props.onEndRename?.();
+    }
+  }
+
+  function cancelInlineRename() {
+    if (renameCommitted) {
+      return;
+    }
+    renameCommitted = true;
+    props.onEndRename?.();
+  }
+
+  const handleDelete = () => {
+    if (props.onDelete) {
+      props.onDelete(props.clip.id);
+    } else {
+      void deleteClip(props.clip.id);
+    }
+  };
 
   effect(() => {
     const clip = props.clip;
@@ -153,6 +209,9 @@ export function ClipCard(props: ClipCardProps) {
       accessibilityLabel={props.clip.title}
       accessibilityState={{ selected: props.selected }}
       onPress={(e) => {
+        if (props.isEditingTitle) {
+          return;
+        }
         const now = Date.now();
         const isRapidRepeat = props.selected && now - lastPressAt < 350;
         lastPressAt = now;
@@ -179,36 +238,94 @@ export function ClipCard(props: ClipCardProps) {
             : undefined
         }
       >
-        <View class="flex-row items-center justify-between gap-2">
-          <View class="flex-row items-center gap-1.5 min-w-0">
-            <Text class="text-xs font-semibold text-primary-foreground select-none">
-              {getClipTypeLabel(props.clip.item_type)}
-            </Text>
-            <If when={props.clip.is_pinned}>
-              <Image
-                testID={props.testID ? `${props.testID}-pinned` : undefined}
-                src={PIN_ICON_SVG}
-                class="size-3 shrink-0 tint-primary-foreground"
-              />
-            </If>
-          </View>
+        <If
+          when={Boolean(props.isEditingTitle)}
+          else={
+            <View class="flex-row items-center justify-between gap-1.5">
+              <View class="flex-row items-center gap-1 min-w-0 flex-1">
+                <Text
+                  testID={
+                    props.testID && props.clip.custom_title
+                      ? `${props.testID}-custom-title`
+                      : undefined
+                  }
+                  class="line-clamp-1 shrink text-xs font-semibold text-primary-foreground select-none"
+                >
+                  {props.clip.custom_title ??
+                    getClipTypeLabel(props.clip.item_type)}
+                </Text>
+                <If when={props.onStartRename !== undefined}>
+                  <Button
+                    testID={
+                      props.testID ? `${props.testID}-rename-btn` : undefined
+                    }
+                    variant="ghost"
+                    size="icon"
+                    accessibilityLabel={t("card.rename")}
+                    onPress={() => {
+                      handleSelect();
+                      props.onStartRename?.(props.clip.id);
+                    }}
+                    class="size-5 shrink-0 rounded-(--radius-inset) p-0 hover:bg-primary-foreground/15"
+                  >
+                    <Image
+                      src={PENCIL_ICON_SVG}
+                      class="size-3 tint-primary-foreground/90"
+                    />
+                  </Button>
+                </If>
+                <If when={props.clip.is_pinned}>
+                  <Image
+                    testID={props.testID ? `${props.testID}-pinned` : undefined}
+                    src={PIN_ICON_SVG}
+                    class="size-3 shrink-0 tint-primary-foreground"
+                  />
+                </If>
+              </View>
 
-          <Text class="shrink-0 text-xs tabular-nums text-primary-foreground/85 select-none">
-            {formatRelativeTime(
-              props.clip.updated_at || props.clip.created_at,
-              locale(),
-            )}
+              <Text class="shrink-0 text-xs tabular-nums text-primary-foreground/85 select-none">
+                {formatRelativeTime(
+                  props.clip.captured_at ||
+                    props.clip.created_at ||
+                    props.clip.updated_at,
+                  locale(),
+                )}
+              </Text>
+            </View>
+          }
+        >
+          <Input
+            testID={props.testID ? `${props.testID}-rename-input` : undefined}
+            size="sm"
+            clearable={false}
+            autoFocus
+            selectTextOnFocus
+            placeholder={t("card.renamePlaceholder")}
+            value={renameDraft()}
+            disabled={savingRename()}
+            onChangeText={(text) => renameDraft.set(text)}
+            onSubmit={() => void commitInlineRename()}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                cancelInlineRename();
+              }
+            }}
+            onBlur={() => {
+              if (!renameCommitted && props.isEditingTitle) {
+                cancelInlineRename();
+              }
+            }}
+          />
+        </If>
+
+        <If when={props.clip.custom_title || props.clip.source_app_name}>
+          <Text class="line-clamp-1 text-xs text-primary-foreground/85 select-none">
+            {props.clip.custom_title
+              ? props.clip.source_app_name
+                ? `${getClipTypeLabel(props.clip.item_type)} · ${props.clip.source_app_name}`
+                : getClipTypeLabel(props.clip.item_type)
+              : (props.clip.source_app_name ?? "")}
           </Text>
-        </View>
-
-        <If when={props.clip.source_app_name}>
-          {(appName) => (
-            <Text
-              class="line-clamp-1 text-xs text-primary-foreground/85 select-none"
-            >
-              {appName()}
-            </Text>
-          )}
         </If>
       </View>
 
@@ -389,6 +506,20 @@ export function ClipCard(props: ClipCardProps) {
             <Image src={EYE_ICON_SVG} class="size-3.5 tint-muted-foreground" />
           </Button>
 
+          <Button
+            testID={props.testID ? `${props.testID}-delete-btn` : undefined}
+            variant="ghost"
+            size="icon"
+            accessibilityLabel={t("card.delete")}
+            onPress={() => handleDelete()}
+            class="size-6 rounded-(--radius-inset) p-0 hover:bg-danger/15"
+          >
+            <Image
+              src={TRASH_ICON_SVG}
+              class="size-3.5 tint-muted-foreground"
+            />
+          </Button>
+
           <If when={props.index < 9}>
             <Badge
               testID={props.testID ? `${props.testID}-shortcut` : undefined}
@@ -443,6 +574,20 @@ export function ClipCard(props: ClipCardProps) {
           {t("card.preview")}
         </Text>
       </MenuItem>
+
+      <If when={props.onStartRename !== undefined}>
+        <MenuItem
+          class={MENU_ITEM_CLASS}
+          onSelect={() => {
+            handleSelect();
+            props.onStartRename?.(props.clip.id);
+          }}
+        >
+          <Text class="text-xs font-medium text-popover-foreground">
+            {t("card.rename")}
+          </Text>
+        </MenuItem>
+      </If>
 
       <MenuItem
         class={MENU_ITEM_CLASS}
@@ -508,7 +653,7 @@ export function ClipCard(props: ClipCardProps) {
       <MenuItem
         destructive
         class={MENU_ITEM_CLASS}
-        onSelect={() => void deleteClip(props.clip.id)}
+        onSelect={() => handleDelete()}
       >
         <Text class="text-xs font-medium text-danger">{t("card.delete")}</Text>
       </MenuItem>

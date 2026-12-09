@@ -12,7 +12,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    classifier::{classify_text_and_html, derive_app_accent, sha256_hex},
+    classifier::{classify_files, classify_text_and_html, derive_app_accent, sha256_hex},
     model::{
         AppSettings, ClipItem, ClipMetadata, ClipType, IgnoredApp, NewClipRecord, Pinboard,
         QueryParams, S3Config,
@@ -136,6 +136,16 @@ impl Database {
             tx.commit()?;
         }
 
+        if current_version < 3 {
+            let tx = conn.transaction()?;
+            apply_migration_v3(&tx)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                params![now_ms()],
+            )?;
+            tx.commit()?;
+        }
+
         seed_default_ignored_apps(&mut conn)?;
         Ok(())
     }
@@ -163,6 +173,7 @@ impl Database {
                 "
                 UPDATE clip_items
                 SET use_count = use_count + 1,
+                    captured_at = ?1,
                     updated_at = ?1,
                     is_pinned = MAX(is_pinned, ?2),
                     source_app_id = COALESCE(?3, source_app_id),
@@ -188,15 +199,15 @@ impl Database {
             tx.execute(
                 "
                 INSERT INTO clip_items (
-                    id, content_hash, item_type, title, plain_text, rich_content,
+                    id, content_hash, item_type, title, custom_title, plain_text, rich_content,
                     blob_path, thumb_path, metadata_json,
                     source_app_id, source_app_name, source_app_icon, source_accent,
-                    is_pinned, use_count, created_at, updated_at, last_used_at, deleted_at
+                    is_pinned, use_count, created_at, captured_at, updated_at, last_used_at, deleted_at
                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?1, ?2, ?3, ?4, NULL, ?5, ?6,
                     ?7, ?8, ?9,
                     ?10, ?11, ?12, ?13,
-                    ?14, 1, ?15, ?15, NULL, NULL
+                    ?14, 1, ?15, ?15, ?15, NULL, NULL
                 )
                 ",
                 params![
@@ -306,13 +317,13 @@ impl Database {
         let data_sql = format!(
             "
             SELECT
-                c.id, c.content_hash, c.item_type, c.title, c.plain_text, c.rich_content,
+                c.id, c.content_hash, c.item_type, c.title, c.custom_title, c.plain_text, c.rich_content,
                 c.blob_path, c.thumb_path, c.metadata_json,
                 c.source_app_id, c.source_app_name, c.source_app_icon, c.source_accent,
-                c.is_pinned, c.use_count, c.created_at, c.updated_at, c.last_used_at, c.deleted_at
+                c.is_pinned, c.use_count, c.created_at, c.captured_at, c.updated_at, c.last_used_at, c.deleted_at
             FROM clip_items c
             WHERE {where_sql}
-            ORDER BY c.updated_at DESC, c.rowid DESC
+            ORDER BY c.captured_at DESC, c.rowid DESC
             LIMIT ?{limit_idx} OFFSET ?{offset_idx}
             "
         );
@@ -370,21 +381,28 @@ impl Database {
         Ok(affected > 0)
     }
 
-    /// Renames a clipboard item's display title.
+    /// Renames a clipboard item's custom display title without changing its chronological order.
+    ///
+    /// Passing a blank/whitespace-only `title` clears the custom name and restores the auto-generated title.
     pub fn rename_item(&self, id: &str, title: &str) -> Result<ClipItem, DbError> {
-        let trimmed = title.trim();
-        if trimmed.is_empty() {
-            return Err(DbError::InvalidArgument("title cannot be empty".to_owned()));
-        }
         let conn = self.lock_conn()?;
+        let existing = fetch_item_by_id(&conn, id)?
+            .ok_or_else(|| DbError::NotFound(format!("clip item {id}")))?;
+        let trimmed = title.trim();
+        let (next_title, next_custom_title) = if trimmed.is_empty() {
+            (derive_default_title(&existing), None)
+        } else {
+            (trimmed.to_owned(), Some(trimmed.to_owned()))
+        };
         let affected = conn.execute(
             "
             UPDATE clip_items
             SET title = ?1,
-                updated_at = MAX(updated_at + 1, ?2)
-            WHERE id = ?3 AND deleted_at IS NULL
+                custom_title = ?2,
+                updated_at = MAX(updated_at + 1, ?3)
+            WHERE id = ?4 AND deleted_at IS NULL
             ",
-            params![trimmed, now_ms(), id],
+            params![next_title, next_custom_title, now_ms(), id],
         )?;
         if affected == 0 {
             return Err(DbError::NotFound(format!("clip item {id}")));
@@ -418,9 +436,14 @@ impl Database {
             _ => {
                 let classified =
                     classify_text_and_html(Some(plain_text), existing.rich_content.as_deref());
+                let preserved_title = if existing.custom_title.is_some() {
+                    existing.title.clone()
+                } else {
+                    classified.title
+                };
                 (
                     classified.item_type,
-                    classified.title,
+                    preserved_title,
                     classified.content_hash,
                     classified.metadata,
                     classified.rich_content,
@@ -691,6 +714,74 @@ impl Database {
         fetch_pinboard_by_id(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("pinboard {id}")))
     }
 
+    /// Atomically reorders active pinboards according to `ordered_ids` and returns the updated list.
+    ///
+    /// Unknown/deleted IDs are ignored, duplicates are collapsed, and any active pinboard omitted
+    /// from `ordered_ids` is appended in its existing relative order.
+    pub fn reorder_pinboards(&self, ordered_ids: &[String]) -> Result<Vec<Pinboard>, DbError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        let mut current: Vec<(String, i64)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "
+                SELECT id, sort_order
+                FROM pinboards
+                WHERE deleted_at IS NULL
+                ORDER BY sort_order ASC, created_at ASC
+                ",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                current.push(row?);
+            }
+        }
+
+        let current_orders: HashMap<&str, i64> = current
+            .iter()
+            .map(|(id, order)| (id.as_str(), *order))
+            .collect();
+
+        let mut seen: HashSet<String> = HashSet::with_capacity(current.len());
+        let mut final_ids: Vec<String> = Vec::with_capacity(current.len());
+
+        for raw_id in ordered_ids {
+            let trimmed = raw_id.trim();
+            if current_orders.contains_key(trimmed) && seen.insert(trimmed.to_owned()) {
+                final_ids.push(trimmed.to_owned());
+            }
+        }
+
+        for (id, _) in &current {
+            if seen.insert(id.clone()) {
+                final_ids.push(id.clone());
+            }
+        }
+
+        let now = now_ms();
+        for (idx, id) in final_ids.iter().enumerate() {
+            let next_order = idx as i64;
+            if current_orders.get(id.as_str()).copied() != Some(next_order) {
+                tx.execute(
+                    "
+                    UPDATE pinboards
+                    SET sort_order = ?1,
+                        updated_at = MAX(updated_at + 1, ?2)
+                    WHERE id = ?3 AND deleted_at IS NULL
+                    ",
+                    params![next_order, now, id],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        drop(conn);
+        self.list_pinboards()
+    }
+
     /// Soft-deletes a pinboard by ID and removes its clip associations.
     pub fn delete_pinboard(&self, id: &str) -> Result<bool, DbError> {
         let mut conn = self.lock_conn()?;
@@ -956,10 +1047,10 @@ impl Database {
         let mut stmt = conn.prepare(
             "
             SELECT
-                c.id, c.content_hash, c.item_type, c.title, c.plain_text, c.rich_content,
+                c.id, c.content_hash, c.item_type, c.title, c.custom_title, c.plain_text, c.rich_content,
                 c.blob_path, c.thumb_path, c.metadata_json,
                 c.source_app_id, c.source_app_name, c.source_app_icon, c.source_accent,
-                c.is_pinned, c.use_count, c.created_at, c.updated_at, c.last_used_at, c.deleted_at
+                c.is_pinned, c.use_count, c.created_at, c.captured_at, c.updated_at, c.last_used_at, c.deleted_at
             FROM clip_items c
             WHERE c.updated_at >= ?1
             ORDER BY c.updated_at ASC, c.rowid ASC
@@ -1134,6 +1225,11 @@ impl Database {
             };
             let merged_use_count = local_use_count.max(item.use_count as i64);
             let merged_created = local_created.min(item.created_at);
+            let remote_captured = if item.captured_at > 0 {
+                item.captured_at
+            } else {
+                item.updated_at.max(item.created_at)
+            };
 
             tx.execute(
                 "
@@ -1141,27 +1237,30 @@ impl Database {
                 SET content_hash = ?1,
                     item_type = ?2,
                     title = ?3,
-                    plain_text = ?4,
-                    rich_content = ?5,
-                    blob_path = COALESCE(?6, blob_path),
-                    thumb_path = COALESCE(?7, thumb_path),
-                    metadata_json = ?8,
-                    source_app_id = COALESCE(?9, source_app_id),
-                    source_app_name = COALESCE(?10, source_app_name),
-                    source_app_icon = COALESCE(?11, source_app_icon),
-                    source_accent = COALESCE(?12, source_accent),
-                    is_pinned = ?13,
-                    use_count = ?14,
-                    created_at = ?15,
-                    updated_at = ?16,
-                    last_used_at = COALESCE(?17, last_used_at),
-                    deleted_at = ?18
-                WHERE id = ?19
+                    custom_title = ?4,
+                    plain_text = ?5,
+                    rich_content = ?6,
+                    blob_path = COALESCE(?7, blob_path),
+                    thumb_path = COALESCE(?8, thumb_path),
+                    metadata_json = ?9,
+                    source_app_id = COALESCE(?10, source_app_id),
+                    source_app_name = COALESCE(?11, source_app_name),
+                    source_app_icon = COALESCE(?12, source_app_icon),
+                    source_accent = COALESCE(?13, source_accent),
+                    is_pinned = ?14,
+                    use_count = ?15,
+                    created_at = ?16,
+                    captured_at = ?17,
+                    updated_at = ?18,
+                    last_used_at = COALESCE(?19, last_used_at),
+                    deleted_at = ?20
+                WHERE id = ?21
                 ",
                 params![
                     item.content_hash,
                     item.item_type.as_str(),
                     item.title,
+                    item.custom_title,
                     item.plain_text,
                     item.rich_content,
                     item.blob_path,
@@ -1174,6 +1273,7 @@ impl Database {
                     i64::from(merged_pinned),
                     merged_use_count,
                     merged_created,
+                    remote_captured,
                     item.updated_at,
                     item.last_used_at,
                     item.deleted_at,
@@ -1244,32 +1344,40 @@ impl Database {
             };
             let merged_use_count = local_use_count.max(item.use_count as i64);
             let merged_created = local_created.min(item.created_at);
+            let remote_captured = if item.captured_at > 0 {
+                item.captured_at
+            } else {
+                item.updated_at.max(item.created_at)
+            };
 
             tx.execute(
                 "
                 UPDATE clip_items
                 SET item_type = ?1,
                     title = ?2,
-                    plain_text = ?3,
-                    rich_content = ?4,
-                    blob_path = COALESCE(?5, blob_path),
-                    thumb_path = COALESCE(?6, thumb_path),
-                    metadata_json = ?7,
-                    source_app_id = COALESCE(?8, source_app_id),
-                    source_app_name = COALESCE(?9, source_app_name),
-                    source_app_icon = COALESCE(?10, source_app_icon),
-                    source_accent = COALESCE(?11, source_accent),
-                    is_pinned = ?12,
-                    use_count = ?13,
-                    created_at = ?14,
-                    updated_at = ?15,
-                    last_used_at = COALESCE(?16, last_used_at),
-                    deleted_at = ?17
-                WHERE id = ?18
+                    custom_title = ?3,
+                    plain_text = ?4,
+                    rich_content = ?5,
+                    blob_path = COALESCE(?6, blob_path),
+                    thumb_path = COALESCE(?7, thumb_path),
+                    metadata_json = ?8,
+                    source_app_id = COALESCE(?9, source_app_id),
+                    source_app_name = COALESCE(?10, source_app_name),
+                    source_app_icon = COALESCE(?11, source_app_icon),
+                    source_accent = COALESCE(?12, source_accent),
+                    is_pinned = ?13,
+                    use_count = ?14,
+                    created_at = ?15,
+                    captured_at = ?16,
+                    updated_at = ?17,
+                    last_used_at = COALESCE(?18, last_used_at),
+                    deleted_at = ?19
+                WHERE id = ?20
                 ",
                 params![
                     item.item_type.as_str(),
                     item.title,
+                    item.custom_title,
                     item.plain_text,
                     item.rich_content,
                     item.blob_path,
@@ -1282,6 +1390,7 @@ impl Database {
                     i64::from(merged_pinned),
                     merged_use_count,
                     merged_created,
+                    remote_captured,
                     item.updated_at,
                     item.last_used_at,
                     item.deleted_at,
@@ -1302,18 +1411,24 @@ impl Database {
             return Ok(true);
         }
 
+        let remote_captured = if item.captured_at > 0 {
+            item.captured_at
+        } else {
+            item.updated_at.max(item.created_at)
+        };
+
         tx.execute(
             "
             INSERT INTO clip_items (
-                id, content_hash, item_type, title, plain_text, rich_content,
+                id, content_hash, item_type, title, custom_title, plain_text, rich_content,
                 blob_path, thumb_path, metadata_json,
                 source_app_id, source_app_name, source_app_icon, source_accent,
-                is_pinned, use_count, created_at, updated_at, last_used_at, deleted_at
+                is_pinned, use_count, created_at, captured_at, updated_at, last_used_at, deleted_at
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?19
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21
             )
             ",
             params![
@@ -1321,6 +1436,7 @@ impl Database {
                 item.content_hash,
                 item.item_type.as_str(),
                 item.title,
+                item.custom_title,
                 item.plain_text,
                 item.rich_content,
                 item.blob_path,
@@ -1333,6 +1449,7 @@ impl Database {
                 i64::from(item.is_pinned),
                 item.use_count as i64,
                 item.created_at,
+                remote_captured,
                 item.updated_at,
                 item.last_used_at,
                 item.deleted_at,
@@ -1588,6 +1705,60 @@ fn apply_migration_v2(tx: &Transaction<'_>) -> Result<(), DbError> {
     Ok(())
 }
 
+fn apply_migration_v3(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(clip_items)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            existing_cols.insert(col?);
+        }
+    }
+
+    if !existing_cols.contains("custom_title") {
+        tx.execute_batch("ALTER TABLE clip_items ADD COLUMN custom_title TEXT;")?;
+    }
+
+    if !existing_cols.contains("captured_at") {
+        tx.execute_batch(
+            "
+            ALTER TABLE clip_items ADD COLUMN captured_at INTEGER NOT NULL DEFAULT 0;
+            UPDATE clip_items SET captured_at = updated_at WHERE captured_at = 0;
+            ",
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_clip_items_captured_at ON clip_items (captured_at DESC);",
+    )?;
+    Ok(())
+}
+
+fn derive_default_title(item: &ClipItem) -> String {
+    match item.item_type {
+        ClipType::Image => match (item.metadata.width, item.metadata.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => format!("Image ({w}x{h})"),
+            _ => "Image".to_owned(),
+        },
+        ClipType::File => {
+            let paths = item.metadata.file_paths.clone().unwrap_or_else(|| {
+                item.plain_text
+                    .as_deref()
+                    .map(|t| {
+                        t.lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            classify_files(&paths).title
+        }
+        _ => classify_text_and_html(item.plain_text.as_deref(), item.rich_content.as_deref()).title,
+    }
+}
+
 fn sync_clip_pinboards(
     tx: &Transaction<'_>,
     clip_id: &str,
@@ -1659,10 +1830,10 @@ fn fetch_item_by_id(conn: &Connection, id: &str) -> Result<Option<ClipItem>, DbE
         .query_row(
             "
             SELECT
-                c.id, c.content_hash, c.item_type, c.title, c.plain_text, c.rich_content,
+                c.id, c.content_hash, c.item_type, c.title, c.custom_title, c.plain_text, c.rich_content,
                 c.blob_path, c.thumb_path, c.metadata_json,
                 c.source_app_id, c.source_app_name, c.source_app_icon, c.source_accent,
-                c.is_pinned, c.use_count, c.created_at, c.updated_at, c.last_used_at, c.deleted_at
+                c.is_pinned, c.use_count, c.created_at, c.captured_at, c.updated_at, c.last_used_at, c.deleted_at
             FROM clip_items c
             WHERE c.id = ?1 AND c.deleted_at IS NULL
             ",
@@ -1717,31 +1888,33 @@ fn attach_pinboard_ids(conn: &Connection, items: &mut [ClipItem]) -> Result<(), 
 fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
     let type_str: String = row.get(2)?;
     let item_type = ClipType::from_str_lossy(&type_str).unwrap_or(ClipType::Text);
-    let metadata_raw: String = row.get(8)?;
+    let metadata_raw: String = row.get(9)?;
     let metadata: ClipMetadata = serde_json::from_str(&metadata_raw).unwrap_or_default();
-    let is_pinned_int: i64 = row.get(13)?;
-    let use_count_int: i64 = row.get(14)?;
+    let is_pinned_int: i64 = row.get(14)?;
+    let use_count_int: i64 = row.get(15)?;
 
     Ok(ClipItem {
         id: row.get(0)?,
         content_hash: row.get(1)?,
         item_type,
         title: row.get(3)?,
-        plain_text: row.get(4)?,
-        rich_content: row.get(5)?,
-        blob_path: row.get(6)?,
-        thumb_path: row.get(7)?,
+        custom_title: row.get(4)?,
+        plain_text: row.get(5)?,
+        rich_content: row.get(6)?,
+        blob_path: row.get(7)?,
+        thumb_path: row.get(8)?,
         metadata,
-        source_app_id: row.get(9)?,
-        source_app_name: row.get(10)?,
-        source_app_icon: row.get(11)?,
-        source_accent: row.get(12)?,
+        source_app_id: row.get(10)?,
+        source_app_name: row.get(11)?,
+        source_app_icon: row.get(12)?,
+        source_accent: row.get(13)?,
         is_pinned: is_pinned_int != 0,
         use_count: use_count_int.max(0) as u64,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
-        last_used_at: row.get(17)?,
-        deleted_at: row.get(18)?,
+        created_at: row.get(16)?,
+        captured_at: row.get(17)?,
+        updated_at: row.get(18)?,
+        last_used_at: row.get(19)?,
+        deleted_at: row.get(20)?,
         pinboard_ids: Vec::new(),
     })
 }
@@ -2152,5 +2325,122 @@ mod tests {
         invalid_cfg.display_mode = "unknown_mode".to_owned();
         let saved_invalid = db.save_settings(&invalid_cfg).unwrap();
         assert_eq!(saved_invalid.display_mode, "active_window");
+    }
+
+    #[test]
+    fn rename_preserves_order_supports_search_and_clear() {
+        let db = Database::open_in_memory().unwrap();
+        let older = db
+            .upsert_clip(make_text_record("ssh root@10.0.0.1", 1000, false))
+            .unwrap();
+        let newer = db
+            .upsert_clip(make_text_record("second clip body", 2000, false))
+            .unwrap();
+
+        assert_eq!(older.custom_title, None);
+        assert_eq!(older.captured_at, 1000);
+        assert_eq!(newer.captured_at, 2000);
+
+        // Rename older clip: order must remain [newer, older], custom_title set, updated_at bumped
+        let renamed = db.rename_item(&older.id, "生产服务器SSH").unwrap();
+        assert_eq!(renamed.title, "生产服务器SSH");
+        assert_eq!(renamed.custom_title.as_deref(), Some("生产服务器SSH"));
+        assert_eq!(renamed.captured_at, 1000);
+        assert!(renamed.updated_at > older.updated_at);
+
+        let (all_items, total) = db.query_items(&QueryParams::default()).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all_items[0].id, newer.id);
+        assert_eq!(all_items[1].id, older.id);
+
+        // Search by 3+ char Chinese custom name (FTS5 trigram)
+        let (found_fts, total_fts) = db
+            .query_items(&QueryParams {
+                search: Some("生产服务".to_owned()),
+                ..QueryParams::default()
+            })
+            .unwrap();
+        assert_eq!(total_fts, 1);
+        assert_eq!(found_fts[0].id, older.id);
+
+        // Search by 2-char Chinese custom name (short-term fallback)
+        let (found_short, total_short) = db
+            .query_items(&QueryParams {
+                search: Some("生产".to_owned()),
+                ..QueryParams::default()
+            })
+            .unwrap();
+        assert_eq!(total_short, 1);
+        assert_eq!(found_short[0].id, older.id);
+
+        // Search by original content still matches
+        let (found_orig, total_orig) = db
+            .query_items(&QueryParams {
+                search: Some("10.0.0.1".to_owned()),
+                ..QueryParams::default()
+            })
+            .unwrap();
+        assert_eq!(total_orig, 1);
+        assert_eq!(found_orig[0].id, older.id);
+
+        // Editing text preserves custom_title
+        let edited = db.update_item_text(&older.id, "ssh root@10.0.0.2").unwrap();
+        assert_eq!(edited.title, "生产服务器SSH");
+        assert_eq!(edited.custom_title.as_deref(), Some("生产服务器SSH"));
+
+        // Clearing custom name restores default title and removes old custom name from search
+        let cleared = db.rename_item(&older.id, "   ").unwrap();
+        assert_eq!(cleared.custom_title, None);
+        assert_eq!(cleared.title, "ssh root@10.0.0.2");
+        assert_eq!(cleared.captured_at, 1000);
+
+        let (_, total_old_name) = db
+            .query_items(&QueryParams {
+                search: Some("生产服务器".to_owned()),
+                ..QueryParams::default()
+            })
+            .unwrap();
+        assert_eq!(total_old_name, 0);
+    }
+
+    #[test]
+    fn reorder_pinboards_is_atomic_and_tolerant() {
+        let db = Database::open_in_memory().unwrap();
+        let a = db.create_pinboard("Alpha", Some("#2563EB")).unwrap();
+        let b = db.create_pinboard("Beta", Some("#059669")).unwrap();
+        let c = db.create_pinboard("Gamma", Some("#D97706")).unwrap();
+
+        assert_eq!(
+            db.list_pinboards()
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![a.id.as_str(), b.id.as_str(), c.id.as_str()]
+        );
+
+        // Reorder with duplicate, unknown ID, and omitted board `b`
+        let reordered = db
+            .reorder_pinboards(&[
+                c.id.clone(),
+                "non-existent".to_owned(),
+                c.id.clone(),
+                a.id.clone(),
+            ])
+            .unwrap();
+        assert_eq!(
+            reordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![c.id.as_str(), a.id.as_str(), b.id.as_str()]
+        );
+        assert_eq!(reordered[0].sort_order, 0);
+        assert_eq!(reordered[1].sort_order, 1);
+        assert_eq!(reordered[2].sort_order, 2);
+
+        // Persisted order matches on subsequent list
+        let listed = db.list_pinboards().unwrap();
+        assert_eq!(
+            listed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![c.id.as_str(), a.id.as_str(), b.id.as_str()]
+        );
     }
 }

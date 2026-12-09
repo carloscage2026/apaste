@@ -10,11 +10,13 @@ import { t } from "nsh/i18n";
 import { APasteEngine } from "apaste-native";
 import {
   CardStrip,
+  DeletePinboardDialog,
   DrawerHeader,
   PasteStackBar,
   PinboardDialog,
   QuickPreview,
 } from "../components";
+import type { Pinboard } from "../store";
 import {
   activeDisplayId,
   closeDrawer,
@@ -63,7 +65,15 @@ export function DrawerWindow() {
   const windowRef = signal<WindowRef | undefined>(undefined);
   let searchInputRef: InputRef | undefined;
   const pinboardDialogOpen = signal(false);
+  const editingPinboard = signal<Pinboard | null>(null);
+  const deletingPinboard = signal<Pinboard | null>(null);
+  const editingClipId = signal<string | null>(null);
   let hadFocus = false;
+
+  const hasOpenModal = () =>
+    pinboardDialogOpen() ||
+    deletingPinboard() !== null ||
+    editingClipId() !== null;
 
   const targetPlacement = computed(() => {
     const all = displays();
@@ -83,6 +93,9 @@ export function DrawerWindow() {
     if (!isDrawerOpen()) {
       hadFocus = false;
       pinboardDialogOpen.set(false);
+      editingPinboard.set(null);
+      deletingPinboard.set(null);
+      editingClipId.set(null);
       return;
     }
     const { bounds } = targetPlacement();
@@ -215,7 +228,7 @@ export function DrawerWindow() {
       activate
       focusable
       closeOnBlur
-      closeOnEscape={!isPreviewOpen() && !pinboardDialogOpen()}
+      closeOnEscape={!isPreviewOpen() && !hasOpenModal()}
       taskbar={false}
       display={targetPlacement().displayId}
       defaultSize={targetPlacement().bounds.size}
@@ -229,14 +242,27 @@ export function DrawerWindow() {
           searchInputRef={(node) => {
             searchInputRef = node;
           }}
-          onOpenCreatePinboard={() => pinboardDialogOpen.set(true)}
+          onOpenCreatePinboard={() => {
+            editingPinboard.set(null);
+            pinboardDialogOpen.set(true);
+          }}
+          onEditPinboard={(board) => {
+            editingPinboard.set(board);
+            pinboardDialogOpen.set(true);
+          }}
+          onDeletePinboard={(board) => {
+            deletingPinboard.set(board);
+          }}
         />
 
         <PasteStackBar />
 
         <CardStrip
-          suppressEscape={pinboardDialogOpen()}
+          suppressEscape={pinboardDialogOpen() || deletingPinboard() !== null}
+          editingClipId={editingClipId()}
           onFocusSearch={() => searchInputRef?.focus()}
+          onStartRenameClip={(clipId) => editingClipId.set(clipId)}
+          onEndRenameClip={() => editingClipId.set(null)}
         />
 
         <If when={activeToastMessage()}>
@@ -273,11 +299,22 @@ export function DrawerWindow() {
           )}
         </If>
 
-        <QuickPreview />
+        <QuickPreview
+          onStartRenameClip={(clipId) => editingClipId.set(clipId)}
+        />
 
         <PinboardDialog
           open={pinboardDialogOpen()}
-          onClose={() => pinboardDialogOpen.set(false)}
+          board={editingPinboard()}
+          onClose={() => {
+            pinboardDialogOpen.set(false);
+            editingPinboard.set(null);
+          }}
+        />
+
+        <DeletePinboardDialog
+          board={deletingPinboard()}
+          onClose={() => deletingPinboard.set(null)}
         />
       </View>
     </Window>

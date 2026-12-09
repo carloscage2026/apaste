@@ -197,4 +197,157 @@ describe("src/components drawer & paste UX", () => {
     await app.press("id:btn-close-drawer-win");
     await app.waitUntil(() => app.window("drawer").state() === null);
   });
+
+  test("supports inline header renaming without changing order, empty string clearing, searching, and card delete button", async () => {
+    const app = await open("./drawer.harness.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 760,
+      locale: "en-US",
+    });
+
+    await app.press("id:btn-seed");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Ready: true | Clips: 6")),
+    );
+
+    // Card 1 is the color clip (#2563EB). Click header rename icon -> inline input appears.
+    await app.press("id:clip-card-1-rename-btn");
+    await app.waitFor("id:clip-card-1-rename-input");
+    await app.type("id:clip-card-1-rename-input", "品牌主色 Brand Primary");
+    await app.submit("id:clip-card-1-rename-input");
+    await app.waitFor("id:clip-card-1-rename-input", { state: "gone" });
+
+    // Order must stay intact: Card 1 is STILL the color clip, now showing custom title
+    await app.waitFor("id:clip-card-1-custom-title");
+    expect(app.texts()).toContain("品牌主色 Brand Primary");
+    expect(app.shows("id:clip-card-1-color-swatch")).toBe(true);
+    expect(app.shows("id:clip-card-0-custom-title")).toBe(false);
+
+    // Search by 2-char Chinese custom name
+    await app.type("id:drawer-search-input", "品牌");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Clips: 1 |")),
+    );
+    expect(app.texts()).toContain("品牌主色 Brand Primary");
+
+    // Search by 3+ char English custom name
+    await app.clear("id:drawer-search-input");
+    await app.type("id:drawer-search-input", "Primary");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Clips: 1 |")),
+    );
+    expect(app.texts()).toContain("品牌主色 Brand Primary");
+
+    // Clear search, open inline editor again, submit empty string -> clears custom name
+    await app.clear("id:drawer-search-input");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Clips: 6 |")),
+    );
+
+    await app.press("id:clip-card-1-rename-btn");
+    await app.waitFor("id:clip-card-1-rename-input");
+    await app.clear("id:clip-card-1-rename-input");
+    await app.submit("id:clip-card-1-rename-input");
+    await app.waitFor("id:clip-card-1-rename-input", { state: "gone" });
+    await app.waitUntil(() => !app.shows("id:clip-card-1-custom-title"));
+
+    // Cleared name no longer matches search
+    await app.type("id:drawer-search-input", "品牌主色");
+    await app.waitFor("id:drawer-empty-no-results");
+    await app.clear("id:drawer-search-input");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Clips: 6 |")),
+    );
+
+    // Escape cancels inline edit cleanly
+    await app.press("id:clip-card-0-rename-btn");
+    await app.waitFor("id:clip-card-0-rename-input");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:clip-card-0-rename-input", { state: "gone" });
+
+    // Card footer delete button removes the clip immediately
+    await app.press("id:clip-card-0-delete-btn");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Clips: 5 |")),
+    );
+  });
+
+  test("supports adding, dragging to reorder, and confirming deletion of pinboards in the drawer", async () => {
+    const app = await open("./drawer.harness.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 760,
+      locale: "en-US",
+    });
+
+    await app.press("id:btn-seed");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Ready: true | Clips: 6")),
+    );
+
+    // Create 3 pinboards: Alpha, Beta, Gamma
+    for (const [idx, name] of [
+      [0, "Alpha"],
+      [2, "Beta"],
+      [4, "Gamma"],
+    ] as const) {
+      await app.press("id:drawer-pinboard-tabs-add");
+      await app.waitFor("id:pinboard-dialog");
+      await app.press(`id:pinboard-color-${idx}`);
+      await app.type("id:pinboard-name-input", name);
+      await app.press("id:pinboard-save-btn");
+      await app.waitFor("id:pinboard-dialog", { state: "gone" });
+    }
+
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("BoardOrder: Alpha,Beta,Gamma")),
+    );
+
+    // Drag Alpha past Beta and Gamma to the end
+    const alphaBox = app.layout("text:Alpha");
+    const gammaBox = app.layout("text:Gamma");
+    expect(alphaBox).not.toBeNull();
+    expect(gammaBox).not.toBeNull();
+    const dragDistanceX =
+      gammaBox!.x + gammaBox!.width - alphaBox!.x + 12;
+
+    await app.drag("text:Alpha", { x: dragDistanceX, y: 0 });
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("BoardOrder: Beta,Gamma,Alpha")),
+    );
+
+    // Select Beta, click its inline delete button -> confirmation dialog MUST appear
+    await app.press("text:Beta");
+    await app.waitUntil(() =>
+      app.texts().some((line) => !line.includes("ActiveBoard: all")),
+    );
+
+    const betaTabLabel = "Delete Pinboard Beta";
+    await app.press(`label:${betaTabLabel}`);
+    await app.waitFor("id:delete-pinboard-dialog");
+
+    // Cancel keeps the board intact
+    await app.press("id:delete-pinboard-cancel-btn");
+    await app.waitFor("id:delete-pinboard-dialog", { state: "gone" });
+    expect(
+      app.texts().some((line) => line.includes("BoardOrder: Beta,Gamma,Alpha")),
+    ).toBe(true);
+
+    // Confirm deletes the board and falls back active tab to "all"
+    await app.press(`label:${betaTabLabel}`);
+    await app.waitFor("id:delete-pinboard-dialog");
+    await app.press("id:delete-pinboard-confirm-btn");
+    await app.waitFor("id:delete-pinboard-dialog", { state: "gone" });
+
+    await app.waitUntil(() =>
+      app
+        .texts()
+        .some(
+          (line) =>
+            line.includes("BoardOrder: Gamma,Alpha") &&
+            line.includes("ActiveBoard: all"),
+        ),
+    );
+  });
 });

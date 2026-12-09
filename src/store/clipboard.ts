@@ -669,18 +669,28 @@ export async function deleteClip(itemId: string): Promise<void> {
   }
 }
 
-/** Renames a clip's title and refreshes clip lists. */
-export async function renameClip(itemId: string, title: string): Promise<void> {
+/** Renames a clip's custom title (or clears it when blank) and refreshes clip lists. */
+export async function renameClip(itemId: string, title: string): Promise<boolean> {
   try {
     const raw = await APasteEngine.renameItem(itemId, title);
     const updated = parseJsonSafe<ClipItem>(raw, "renameClip", reportStoreError, isClipItem);
     if (!updated) {
-      return;
+      return false;
     }
-    _errorMessage.set(null);
+    const cleared = title.trim().length === 0;
+    batch(() => {
+      _errorMessage.set(null);
+      _statusMessage.set(cleared ? t("status.nameCleared") : t("status.renamed"));
+    });
     await Promise.all([refreshClips(), refreshPasteStack()]);
+    const nextIdx = _items().findIndex((item) => item.id === itemId);
+    if (nextIdx >= 0) {
+      _selectedIndex.set(nextIdx);
+    }
+    return true;
   } catch (err) {
     reportStoreError(`renameClip: ${toErrorMessage(err)}`);
+    return false;
   }
 }
 
@@ -768,6 +778,66 @@ export async function updatePinboard(
     syncRevisionIfExpected(beforeRev);
   } catch (err) {
     reportStoreError(`updatePinboard: ${toErrorMessage(err)}`);
+  }
+}
+
+/** Atomically reorders pinboards with optimistic UI update and rollback on error. */
+export async function reorderPinboards(orderedIds: string[]): Promise<void> {
+  const current = _pinboards();
+  if (current.length <= 1 || orderedIds.length === 0) {
+    return;
+  }
+
+  const byId = new Map(current.map((board) => [board.id, board]));
+  const seen = new Set<string>();
+  const optimistic: Pinboard[] = [];
+
+  for (const id of orderedIds) {
+    const board = byId.get(id);
+    if (board && !seen.has(id)) {
+      seen.add(id);
+      optimistic.push({ ...board, sort_order: optimistic.length });
+    }
+  }
+  for (const board of current) {
+    if (!seen.has(board.id)) {
+      seen.add(board.id);
+      optimistic.push({ ...board, sort_order: optimistic.length });
+    }
+  }
+
+  const unchanged =
+    optimistic.length === current.length &&
+    optimistic.every((board, idx) => board.id === current[idx]?.id);
+  if (unchanged) {
+    return;
+  }
+
+  _pinboards.set(optimistic);
+  const beforeRev = APasteEngine.getRevision();
+
+  try {
+    const raw = await APasteEngine.reorderPinboards(
+      JSON.stringify(optimistic.map((b) => b.id)),
+    );
+    const persisted = parseJsonSafe<Pinboard[]>(
+      raw,
+      "reorderPinboards",
+      reportStoreError,
+      (v): v is Pinboard[] => Array.isArray(v) && v.every(isPinboard),
+    );
+    if (persisted) {
+      batch(() => {
+        _pinboards.set(persisted);
+        _errorMessage.set(null);
+      });
+      syncRevisionIfExpected(beforeRev);
+    } else {
+      await refreshPinboards();
+    }
+  } catch (err) {
+    reportStoreError(`reorderPinboards: ${toErrorMessage(err)}`);
+    await refreshPinboards();
   }
 }
 

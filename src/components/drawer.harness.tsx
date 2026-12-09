@@ -1,7 +1,9 @@
 import path from "path";
 import { mount, platform, signal, Text, View } from "nsh";
 import { displays, Window } from "nsh/desktop";
+import type { Pinboard } from "../store";
 import {
+  activePinboardId,
   clearPasteStack,
   clipItems,
   closeDrawer,
@@ -26,6 +28,7 @@ import { Button } from "../ui";
 import { DrawerWindow } from "../windows/DrawerWindow";
 import {
   CardStrip,
+  DeletePinboardDialog,
   DrawerHeader,
   PasteStackBar,
   PinboardDialog,
@@ -47,7 +50,13 @@ function makeTempDataDir(): string {
 function DrawerHarness() {
   const ready = signal(false);
   const pinboardDialogOpen = signal(false);
+  const editingPinboard = signal<Pinboard | null>(null);
+  const deletingPinboard = signal<Pinboard | null>(null);
+  const editingClipId = signal<string | null>(null);
   const mountDrawerWindow = signal(false);
+
+  const hasOpenModal = () =>
+    pinboardDialogOpen() || deletingPinboard() !== null;
 
   async function handleSeed() {
     const info = await initEngine(makeTempDataDir());
@@ -175,7 +184,7 @@ function DrawerHarness() {
         </View>
 
         <Text testID="harness-status" class="text-xs text-muted-foreground">
-          {`Ready: ${ready()} | Clips: ${clipItems().length} | Selected: ${selectedIndex()}:${selectedClip()?.item_type ?? "none"} | Pinboards: ${pinboards().length} | Stack: ${isPasteStackEnabled()}:${pasteStackCount()} | Preview: ${isPreviewOpen()}:${previewClip()?.item_type ?? "none"} | Settings: ${isSettingsOpen()} | DrawerWin: ${isDrawerOpen()} | Display: ${displayBoundsText()}`}
+          {`Ready: ${ready()} | Clips: ${clipItems().length} | Selected: ${selectedIndex()}:${selectedClip()?.item_type ?? "none"} | Pinboards: ${pinboards().length} | BoardOrder: ${pinboards().map((b) => b.name).join(",")} | ActiveBoard: ${activePinboardId()} | Stack: ${isPasteStackEnabled()}:${pasteStackCount()} | Preview: ${isPreviewOpen()}:${previewClip()?.item_type ?? "none"} | Settings: ${isSettingsOpen()} | DrawerWin: ${isDrawerOpen()} | Display: ${displayBoundsText()}`}
         </Text>
       </View>
 
@@ -184,17 +193,43 @@ function DrawerHarness() {
         class="h-[340px] gap-1.5 rounded-(--radius-panel) border border-border bg-surface px-3 py-1.5"
       >
         <DrawerHeader
-          onOpenCreatePinboard={() => pinboardDialogOpen.set(true)}
+          onOpenCreatePinboard={() => {
+            editingPinboard.set(null);
+            pinboardDialogOpen.set(true);
+          }}
+          onEditPinboard={(board) => {
+            editingPinboard.set(board);
+            pinboardDialogOpen.set(true);
+          }}
+          onDeletePinboard={(board) => {
+            deletingPinboard.set(board);
+          }}
         />
         <PasteStackBar />
-        <CardStrip suppressEscape={pinboardDialogOpen()} />
+        <CardStrip
+          suppressEscape={hasOpenModal()}
+          editingClipId={editingClipId()}
+          onStartRenameClip={(clipId) => editingClipId.set(clipId)}
+          onEndRenameClip={() => editingClipId.set(null)}
+        />
       </View>
 
-      <QuickPreview />
+      <QuickPreview
+        onStartRenameClip={(clipId) => editingClipId.set(clipId)}
+      />
 
       <PinboardDialog
         open={pinboardDialogOpen()}
-        onClose={() => pinboardDialogOpen.set(false)}
+        board={editingPinboard()}
+        onClose={() => {
+          pinboardDialogOpen.set(false);
+          editingPinboard.set(null);
+        }}
+      />
+
+      <DeletePinboardDialog
+        board={deletingPinboard()}
+        onClose={() => deletingPinboard.set(null)}
       />
 
       <If when={mountDrawerWindow()}>

@@ -21,7 +21,7 @@
     "syncNow": "立即同步"
   },
   "drawer": {
-    "searchPlaceholder": "搜索剪贴内容、应用、网址…",
+    "searchPlaceholder": "搜索名称、内容、应用、网址…",
     "allTypes": "全部类型",
     "emptyTitle": "剪贴板历史为空",
     "emptyDescription": "复制文本、链接、图片、文件或颜色后将显示在这里。",
@@ -30,6 +30,14 @@
     "historyTab": "剪贴板历史",
     "addPinboard": "新建看板",
     "newPinboardTitle": "创建看板",
+    "editPinboardTitle": "编辑看板",
+    "editPinboard": "编辑看板",
+    "savePinboard": "保存",
+    "deletePinboard": "删除看板",
+    "deletePinboardTitle": "删除看板",
+    "deletePinboardConfirm": "确定删除看板「%{name}」吗？看板内的剪贴记录仍会保留在剪贴板历史中。",
+    "movePinboardLeft": "向左移动",
+    "movePinboardRight": "向右移动",
     "newPinboardPlaceholder": "输入看板名称…",
     "pasteStackToggle": "顺序粘贴栈",
     "openSettings": "设置"
@@ -55,6 +63,10 @@
     "removeFromPinboard": "从看板移除",
     "preview": "快速预览",
     "rename": "重命名",
+    "renameTitle": "命名剪贴记录",
+    "renamePlaceholder": "输入便于搜索的自定义名称…",
+    "renameClear": "清除名称",
+    "renameSave": "保存名称",
     "delete": "删除",
     "chars": "%{count} 个字符",
     "lines": "%{count} 行",
@@ -191,6 +203,8 @@
     "accessibilityFallback": "已复制到剪贴板 — 请授予辅助功能权限以启用直接粘贴",
     "stackPasted": "已粘贴栈内下一项",
     "stackEmpty": "粘贴栈为空",
-    "historyCleared": "已清除 %{count} 条记录"
+    "historyCleared": "已清除 %{count} 条记录",
+    "renamed": "已保存名称",
+    "nameCleared": "已清除名称"
   }
 }

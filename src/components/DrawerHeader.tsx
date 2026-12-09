@@ -1,13 +1,14 @@
 import { computed, Image, Scroll, Text, View } from "nsh";
 import type { InputRef } from "nsh";
 import { t } from "nsh/i18n";
-import type { ClipTypeFilter } from "../store";
+import type { ClipTypeFilter, Pinboard } from "../store";
 import {
   activePinboardId,
   isPasteStackEnabled,
   openSettings,
   pasteStackCount,
   pinboards,
+  reorderPinboards,
   searchQuery,
   selectedType,
   setActivePinboard,
@@ -48,6 +49,10 @@ const TYPE_FILTER_OPTIONS = [
 export interface DrawerHeaderProps {
   /** Opens the Create Pinboard modal dialog. */
   onOpenCreatePinboard: () => void;
+  /** Optional handler invoked to edit an existing Pinboard. */
+  onEditPinboard?: (board: Pinboard) => void;
+  /** Optional handler invoked to confirm deleting an existing Pinboard. */
+  onDeletePinboard?: (board: Pinboard) => void;
   /** Optional ref forwarded to the search {@link Input}. */
   searchInputRef?: InputRef | ((node: InputRef) => void);
   /** Identifier for UI tests (`id:<testID>`). */
@@ -63,14 +68,22 @@ export function DrawerHeader(props: DrawerHeaderProps) {
     {
       id: "all",
       label: t("drawer.historyTab"),
+      draggable: false,
+      deletable: false,
     },
     ...pinboards().map((board) => ({
       id: board.id,
       label: board.name,
       color: board.color,
       count: board.item_count,
+      draggable: true,
+      deletable: true,
     })),
   ]);
+
+  function findPinboardById(id: string): Pinboard | undefined {
+    return pinboards().find((board) => board.id === id);
+  }
 
   return (
     <View testID={props.testID ?? "drawer-header"} class="gap-1.5">
@@ -87,7 +100,32 @@ export function DrawerHeader(props: DrawerHeaderProps) {
             activeId={activePinboardId()}
             onSelect={(id) => setActivePinboard(id)}
             onAdd={() => props.onOpenCreatePinboard()}
+            onReorder={(orderedIds) => void reorderPinboards(orderedIds)}
+            onEdit={
+              props.onEditPinboard
+                ? (id) => {
+                    const board = findPinboardById(id);
+                    if (board) {
+                      props.onEditPinboard?.(board);
+                    }
+                  }
+                : undefined
+            }
+            onDelete={
+              props.onDeletePinboard
+                ? (id) => {
+                    const board = findPinboardById(id);
+                    if (board) {
+                      props.onDeletePinboard?.(board);
+                    }
+                  }
+                : undefined
+            }
             addLabel={t("drawer.addPinboard")}
+            editLabel={t("drawer.editPinboard")}
+            deleteLabel={t("drawer.deletePinboard")}
+            moveLeftLabel={t("drawer.movePinboardLeft")}
+            moveRightLabel={t("drawer.movePinboardRight")}
             accessibilityLabel={t("settings.tabs.pinboards")}
           />
         </Scroll>

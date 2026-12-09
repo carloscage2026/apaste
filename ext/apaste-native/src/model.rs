@@ -95,6 +95,9 @@ pub struct ClipItem {
     pub item_type: ClipType,
     /// Concise display title shown in card headers and previews.
     pub title: String,
+    /// User-assigned custom name, if explicitly renamed (`None` when using auto-generated title).
+    #[serde(default)]
+    pub custom_title: Option<String>,
     /// Plain-text representation (or newline-joined paths for file items).
     pub plain_text: Option<String>,
     /// Optional HTML payload for rich text / formatted snippets.
@@ -119,6 +122,9 @@ pub struct ClipItem {
     pub use_count: u64,
     /// Creation timestamp in Unix milliseconds.
     pub created_at: i64,
+    /// Last capture/re-capture timestamp in Unix milliseconds (used for chronological ordering).
+    #[serde(default)]
+    pub captured_at: i64,
     /// Last modification/re-capture timestamp in Unix milliseconds.
     pub updated_at: i64,
     /// Last paste/copy timestamp in Unix milliseconds.

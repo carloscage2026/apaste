@@ -1,6 +1,7 @@
 import { effect, signal, View } from "nsh";
 import { t } from "nsh/i18n";
-import { createPinboard } from "../store";
+import type { Pinboard } from "../store";
+import { createPinboard, updatePinboard } from "../store";
 import { Button, Dialog, Input } from "../ui";
 
 /** Preset Pinboard tag colors (user-chosen data colors, not UI chrome). */
@@ -19,14 +20,16 @@ const PINBOARD_PRESET_COLORS = [
 export interface PinboardDialogProps {
   /** Controls dialog visibility. */
   open: boolean;
-  /** Invoked when the dialog closes without saving or after creation succeeds. */
+  /** Optional existing Pinboard to edit; omit or pass `null` to create a new Pinboard. */
+  board?: Pinboard | null;
+  /** Invoked when the dialog closes without saving or after saving succeeds. */
   onClose: () => void;
   /** Identifier for UI tests (`id:<testID>`). */
   testID?: string;
 }
 
 /**
- * Modal dialog for creating a new Pinboard with a name and preset data color tag.
+ * Modal dialog for creating or editing a Pinboard's name and preset data color tag.
  */
 export function PinboardDialog(props: PinboardDialogProps) {
   const name = signal("");
@@ -35,11 +38,14 @@ export function PinboardDialog(props: PinboardDialogProps) {
 
   effect(() => {
     if (props.open) {
-      name.set("");
-      selectedColor.set(PINBOARD_PRESET_COLORS[0]);
+      const target = props.board ?? null;
+      name.set(target?.name ?? "");
+      selectedColor.set(target?.color ?? PINBOARD_PRESET_COLORS[0]);
       saving.set(false);
     }
   });
+
+  const isEditing = () => Boolean(props.board);
 
   async function handleSave() {
     const trimmed = name().trim();
@@ -48,9 +54,18 @@ export function PinboardDialog(props: PinboardDialogProps) {
     }
     saving.set(true);
     try {
-      const created = await createPinboard(trimmed, selectedColor());
-      if (created) {
+      const target = props.board ?? null;
+      if (target) {
+        await updatePinboard(target.id, {
+          name: trimmed,
+          color: selectedColor(),
+        });
         props.onClose();
+      } else {
+        const created = await createPinboard(trimmed, selectedColor());
+        if (created) {
+          props.onClose();
+        }
       }
     } finally {
       saving.set(false);
@@ -61,7 +76,11 @@ export function PinboardDialog(props: PinboardDialogProps) {
     <Dialog
       testID={props.testID ?? "pinboard-dialog"}
       open={props.open}
-      title={t("drawer.newPinboardTitle")}
+      title={
+        isEditing()
+          ? t("drawer.editPinboardTitle")
+          : t("drawer.newPinboardTitle")
+      }
       width={380}
       onClose={() => props.onClose()}
     >
@@ -108,7 +127,9 @@ export function PinboardDialog(props: PinboardDialogProps) {
             testID="pinboard-save-btn"
             variant="primary"
             size="md"
-            title={t("drawer.addPinboard")}
+            title={
+              isEditing() ? t("drawer.savePinboard") : t("drawer.addPinboard")
+            }
             disabled={name().trim().length === 0 || saving()}
             busy={saving()}
             onPress={() => void handleSave()}

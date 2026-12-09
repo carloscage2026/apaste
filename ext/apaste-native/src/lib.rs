@@ -1082,6 +1082,22 @@ impl APasteEngine {
         .await
     }
 
+    /// Atomically reorders active pinboards according to a JSON array of pinboard IDs and returns the updated `Pinboard[]` JSON.
+    pub async fn reorder_pinboards(ordered_ids_json: String) -> Result<String, String> {
+        run_blocking(move || {
+            let state = get_or_init_engine()?;
+            let ordered_ids: Vec<String> = serde_json::from_str(&ordered_ids_json)
+                .map_err(|e| format!("invalid pinboard order JSON: {e}"))?;
+            let boards = state
+                .db
+                .reorder_pinboards(&ordered_ids)
+                .map_err(|e| e.to_string())?;
+            state.bump_revision();
+            serde_json::to_string(&boards).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
     /// Deletes a pinboard by ID.
     pub async fn delete_pinboard(id: String) -> Result<bool, String> {
         run_blocking(move || {

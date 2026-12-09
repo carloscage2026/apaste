@@ -11,7 +11,7 @@ import {
 } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { APasteEngine } from "apaste-native";
-import trayIcon from "./assets/tray-icon.svg";
+import trayIcon from "./assets/icon.png";
 import { checkAppUpdate } from "./src/services/updater";
 import {
   appSettings,

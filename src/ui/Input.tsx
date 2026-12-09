@@ -1,5 +1,5 @@
 import { Image, Text, View } from "nsh";
-import type { InputRef, JSX, ReturnKeyType, SubmitBehavior } from "nsh";
+import type { InputRef, JSX, KeyEvent, ReturnKeyType, SubmitBehavior } from "nsh";
 import { Button as BaseButton, Input as BaseInput } from "nsh/base";
 
 const CLEAR_ICON_SVG =
@@ -17,6 +17,8 @@ export interface InputProps {
   label?: string;
   /** Optional leading icon rendered before the text field. */
   leadingIcon?: JSX.Element;
+  /** Visual height/density variant (`"md"` by default; `"sm"` for inline compact editing). */
+  size?: "md" | "sm";
   /** Shows a clear button when `value` is non-empty (`true` by default). */
   clearable?: boolean;
   /** Disables editing and focus. */
@@ -59,6 +61,8 @@ export interface InputProps {
   onFocus?: () => void;
   /** Invoked when the input loses focus. */
   onBlur?: () => void;
+  /** Invoked on hardware keydown while focused. */
+  onKeyDown?: (e: KeyEvent) => void;
 }
 
 /**
@@ -91,8 +95,10 @@ export function Input(props: InputProps) {
 
       <View
         testID={props.testID ? `${props.testID}-container` : undefined}
-        class="min-h-9 flex-row items-center gap-2 rounded-(--radius) border border-input bg-surface-elevated px-3 transition-colors focus-within:border-ring focus-within:outline-2 focus-within:outline-ring/30"
+        class="flex-row items-center border border-input bg-surface-elevated transition-colors focus-within:border-ring focus-within:outline-2 focus-within:outline-ring/30"
         classList={{
+          "min-h-9 gap-2 rounded-(--radius) px-3": props.size !== "sm",
+          "min-h-6 gap-1 rounded-(--radius-inset) px-2": props.size === "sm",
           "opacity-50": Boolean(props.disabled),
         }}
       >
@@ -126,7 +132,12 @@ export function Input(props: InputProps) {
           onSubmit={props.onSubmit}
           onFocus={props.onFocus}
           onBlur={props.onBlur}
-          class="flex-1 py-1.5 text-sm text-foreground placeholder:text-muted-foreground selection:bg-primary/25 caret-primary"
+          onKeyDown={props.onKeyDown}
+          class="flex-1 text-foreground placeholder:text-muted-foreground selection:bg-primary/25 caret-primary"
+          classList={{
+            "py-1.5 text-sm": props.size !== "sm",
+            "py-0.5 text-xs": props.size === "sm",
+          }}
         />
 
         <If when={showClear()}>

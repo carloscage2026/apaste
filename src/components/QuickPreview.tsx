@@ -18,6 +18,8 @@ import {
 
 /** Props for {@link QuickPreview}. */
 export interface QuickPreviewProps {
+  /** Optional handler to close preview and start inline renaming for the previewed clip. */
+  onStartRenameClip?: (clipId: string) => void;
   /** Identifier for UI tests (`id:<testID>`). */
   testID?: string;
 }
@@ -47,7 +49,7 @@ export function QuickPreview(props: QuickPreviewProps) {
     <Dialog
       testID={props.testID ?? "quick-preview-dialog"}
       open={isPreviewOpen()}
-      title={previewClip()?.title ?? t("preview.title")}
+      title={previewClip()?.custom_title ?? previewClip()?.title ?? t("preview.title")}
       width={640}
       maxHeight={540}
       onClose={() => closePreview()}
@@ -200,13 +202,28 @@ export function QuickPreview(props: QuickPreviewProps) {
             </View>
 
             <View class="flex-row flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
-              <Button
-                testID="preview-add-stack-btn"
-                variant="secondary"
-                size="sm"
-                title={t("card.addToStack")}
-                onPress={() => void pushToPasteStack(clip().id)}
-              />
+              <View class="flex-row items-center gap-2">
+                <Button
+                  testID="preview-add-stack-btn"
+                  variant="secondary"
+                  size="sm"
+                  title={t("card.addToStack")}
+                  onPress={() => void pushToPasteStack(clip().id)}
+                />
+                <If when={props.onStartRenameClip !== undefined}>
+                  <Button
+                    testID="preview-rename-btn"
+                    variant="secondary"
+                    size="sm"
+                    title={t("card.rename")}
+                    onPress={() => {
+                      const id = clip().id;
+                      closePreview();
+                      props.onStartRenameClip?.(id);
+                    }}
+                  />
+                </If>
+              </View>
 
               <View class="flex-row items-center gap-2">
                 <Button
