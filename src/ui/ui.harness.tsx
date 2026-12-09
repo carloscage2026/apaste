@@ -44,6 +44,8 @@ function makeKeyEvent(
     },
     repeat: false,
     defaultPrevented: false,
+    timestamp: 0,
+    cancelled: false,
   };
 }
 

@@ -933,6 +933,11 @@ export function ShortcutRecorder(props: ShortcutRecorderProps) {
       repeat: ev.repeat,
       modifiers: ev.modifiers,
       defaultPrevented: true,
+      // NSH 0.9 `KeyEvent` requires `timestamp`/`cancelled`. The native capture
+      // hook carries no recorded time, so stamp the conversion time; desktop
+      // key releases are never cancelled by the platform.
+      timestamp: Date.now(),
+      cancelled: false,
     });
 
     void adapter
