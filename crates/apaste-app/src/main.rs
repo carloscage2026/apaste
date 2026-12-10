@@ -69,7 +69,10 @@ fn main() {
         tracing::warn!("clipboard watcher failed to start: {err}");
     }
 
+    // The drawer is often the only window; closing it must not quit the tray-resident app.
+    // Quit only through the tray menu (`cx.quit()`).
     gpui_kit::application()
+        .with_quit_mode(QuitMode::Explicit)
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
