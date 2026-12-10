@@ -32,12 +32,18 @@ export interface ButtonProps {
   accessibilityHint?: string;
   /** Extends the press hit area beyond the button's visual bounds. */
   hitSlop?: number | Partial<Edges>;
+  /** Whether the button can receive keyboard focus (`true` by default). */
+  focusable?: boolean;
   /** Identifier for UI tests (`id:<testID>`). */
   testID?: string;
   /** Additional layout classes merged after base button styling. */
   class?: string;
   /** Invoked when the button is activated by pointer, touch, or keyboard. */
   onPress?: () => void;
+  /** Invoked when a pointer/key press begins on the button. */
+  onPressDown?: () => void;
+  /** Invoked when a pointer/key press ends or cancels on the button. */
+  onPressUp?: () => void;
   /** Custom content or text label. */
   children?: JSX.Element | string;
 }
@@ -66,7 +72,10 @@ export function Button(props: ButtonProps) {
       accessibilityLabel={props.accessibilityLabel}
       accessibilityHint={props.accessibilityHint}
       hitSlop={props.hitSlop}
+      focusable={props.focusable}
       onPress={props.onPress}
+      onPressDown={props.onPressDown}
+      onPressUp={props.onPressUp}
       class={rootClass()}
       classList={{
         "bg-primary text-primary-foreground hover:bg-primary/90 active:bg-primary/80 selected:bg-primary/90":

@@ -90,6 +90,7 @@ export function PinboardDialog(props: PinboardDialogProps) {
           placeholder={t("drawer.newPinboardPlaceholder")}
           value={name()}
           autoFocus
+          submitBehavior="submit"
           onChangeText={(text) => name.set(text)}
           onSubmit={() => void handleSave()}
         />

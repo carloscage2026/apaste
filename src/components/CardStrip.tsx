@@ -1,18 +1,24 @@
-import { effect, keymap, List, View } from "nsh";
+import { cleanup, effect, keymap, List, signal, View } from "nsh";
 import type { ListRef } from "nsh";
 import { isAvailable as isDesktopWindowAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   activePinboardId,
+  cancelRenameClip,
   clipItems,
   closeDrawer,
   closePreview,
+  commitRenameClip,
   deleteClip,
+  editingClipId,
+  isDrawerOpen,
+  isEditingClip,
   isPreviewOpen,
   openPreview,
   pasteByQuickIndex,
   pasteClip,
   pasteSelected,
+  scrollToLatestSeq,
   searchQuery,
   selectedClip,
   selectedIndex,
@@ -20,6 +26,7 @@ import {
   selectIndex,
   selectNext,
   selectPrev,
+  startRenameClip,
   togglePreview,
 } from "../store";
 import { EmptyState } from "../ui";
@@ -46,30 +53,84 @@ export interface CardStripProps {
  * and window-scoped keyboard navigation & quick-paste shortcuts.
  */
 export function CardStrip(props: CardStripProps) {
-  let listRef: ListRef | undefined;
+  const listRef = signal<ListRef | undefined>(undefined);
+  let visibleKeys = new Set<string>();
 
   const hasActiveFilters = () =>
     searchQuery().trim().length > 0 ||
     selectedType() !== "all" ||
     activePinboardId() !== "all";
 
+  const activeEditingId = () => props.editingClipId ?? editingClipId();
+  const isInlineEditing = () => Boolean(activeEditingId()) || isEditingClip();
+
+  function scrollListToLatest(list: ListRef | undefined): void {
+    if (!list) {
+      return;
+    }
+    list.scrollToOffset({ offset: 0, animated: false });
+    list.scrollToIndex({ index: 0, animated: false, viewPosition: 0 });
+  }
+
+  effect(() => {
+    if (clipItems().length === 0) {
+      listRef.set(undefined);
+      visibleKeys = new Set<string>();
+    }
+  });
+
+  effect(() => {
+    const seq = scrollToLatestSeq();
+    const list = listRef();
+    const len = clipItems().length;
+    if (seq > 0 && list && len > 0) {
+      scrollListToLatest(list);
+    }
+  });
+
+  effect(() => {
+    const open = isDrawerOpen();
+    const seq = scrollToLatestSeq();
+    const list = listRef();
+    const len = clipItems().length;
+    if (!open || seq <= 0 || !list || len <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (isDrawerOpen() && selectedIndex() === 0 && clipItems().length > 0) {
+        scrollListToLatest(listRef());
+      }
+    }, 32);
+    cleanup(() => clearTimeout(timer));
+  });
+
+  let skipNextSelectionScroll = false;
+
   effect(() => {
     const idx = selectedIndex();
-    const len = clipItems().length;
-    if (len > 0 && idx >= 0 && idx < len) {
-      listRef?.scrollToIndex({
-        index: idx,
-        animated: true,
-        viewPosition: 0.5,
-      });
+    const list = listRef();
+    const items = clipItems();
+    if (skipNextSelectionScroll) {
+      skipNextSelectionScroll = false;
+      return;
     }
+    if (!list || items.length === 0 || idx < 0 || idx >= items.length) {
+      return;
+    }
+    const target = items[idx];
+    if (target && visibleKeys.has(target.id)) {
+      return;
+    }
+    list.scrollToIndex({
+      index: idx,
+      animated: !isInlineEditing(),
+      viewPosition: idx === 0 ? 0 : 0.5,
+    });
   });
 
   const windowScopeOptions = isDesktopWindowAvailable
     ? ({ scope: "window" } as const)
     : undefined;
-
-  const isInlineEditing = () => Boolean(props.editingClipId);
 
   keymap.bind(
     "left",
@@ -99,7 +160,7 @@ export function CardStrip(props: CardStripProps) {
       }
       void pasteSelected();
     },
-    { ...windowScopeOptions, when: "always", overFocused: "pointer" },
+    { ...windowScopeOptions, when: "notEditing", overFocused: "pointer" },
   );
   keymap.bind(
     "shift+enter",
@@ -109,7 +170,7 @@ export function CardStrip(props: CardStripProps) {
       }
       void pasteSelected({ plainTextOnly: true });
     },
-    { ...windowScopeOptions, when: "always", overFocused: "pointer" },
+    { ...windowScopeOptions, when: "notEditing", overFocused: "pointer" },
   );
   keymap.bind(
     "space",
@@ -129,24 +190,32 @@ export function CardStrip(props: CardStripProps) {
       }
       const clip = selectedClip();
       if (clip) {
+        startRenameClip(clip.id);
         props.onStartRenameClip?.(clip.id);
       }
     },
     { ...windowScopeOptions, when: "notEditing" },
   );
-  keymap.bind(
-    "escape",
-    () => {
-      if (isInlineEditing()) {
-        props.onEndRenameClip?.();
-      } else if (isPreviewOpen()) {
-        closePreview();
-      } else if (!props.suppressEscape) {
-        closeDrawer();
-      }
-    },
-    { ...windowScopeOptions, when: "always" },
-  );
+  effect(() => {
+    if (props.suppressEscape) {
+      return;
+    }
+    const unbind = keymap.bind(
+      "escape",
+      () => {
+        if (isInlineEditing()) {
+          cancelRenameClip();
+          props.onEndRenameClip?.();
+        } else if (isPreviewOpen()) {
+          closePreview();
+        } else {
+          closeDrawer();
+        }
+      },
+      { ...windowScopeOptions, when: "always" },
+    );
+    cleanup(unbind);
+  });
   keymap.bind(
     "backspace",
     () => {
@@ -176,6 +245,12 @@ export function CardStrip(props: CardStripProps) {
   keymap.bind(
     "mod+f",
     () => {
+      if (props.suppressEscape) {
+        return;
+      }
+      if (isInlineEditing()) {
+        void commitRenameClip();
+      }
       props.onFocusSearch?.();
     },
     { ...windowScopeOptions, when: "always" },
@@ -185,6 +260,9 @@ export function CardStrip(props: CardStripProps) {
     keymap.bind(
       `mod+${slot + 1}`,
       () => {
+        if (props.suppressEscape || isInlineEditing()) {
+          return;
+        }
         void pasteByQuickIndex(slot);
       },
       { ...windowScopeOptions, when: "always" },
@@ -217,12 +295,19 @@ export function CardStrip(props: CardStripProps) {
       >
         <List
           ref={(node) => {
-            listRef = node;
+            listRef.set(node);
           }}
           testID="drawer-card-list"
           each={clipItems()}
           horizontal
           estimatedItemSize={240}
+          keyboardShouldPersistTaps="handled"
+          viewabilityConfig={{ itemVisibleThreshold: 0.95 }}
+          onViewableItemsChange={({ viewableItems }) => {
+            visibleKeys = new Set(
+              viewableItems.filter((v) => v.isViewable).map((v) => v.key),
+            );
+          }}
           keyExtractor={(item) => item.id}
           class="flex-1 w-full"
           contentStyle={{
@@ -241,13 +326,20 @@ export function CardStrip(props: CardStripProps) {
               onSelect={(idx) => selectIndex(idx)}
               onPaste={(clipId, opts) => void pasteClip(clipId, opts)}
               onPreview={(clipId) => openPreview(clipId)}
-              isEditingTitle={props.editingClipId === item().id}
-              onStartRename={
-                props.onStartRenameClip
-                  ? (clipId) => props.onStartRenameClip?.(clipId)
-                  : undefined
-              }
-              onEndRename={() => props.onEndRenameClip?.()}
+              isEditingTitle={activeEditingId() === item().id}
+              onStartRename={(clipId) => {
+                if (clipItems()[selectedIndex()]?.id !== clipId) {
+                  skipNextSelectionScroll = true;
+                  queueMicrotask(() => {
+                    skipNextSelectionScroll = false;
+                  });
+                }
+                startRenameClip(clipId);
+                props.onStartRenameClip?.(clipId);
+              }}
+              onEndRename={() => {
+                props.onEndRenameClip?.();
+              }}
             />
           )}
         </List>

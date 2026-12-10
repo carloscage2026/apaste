@@ -4,8 +4,12 @@ import { t } from "nsh/i18n";
 import type { ClipTypeFilter, Pinboard } from "../store";
 import {
   activePinboardId,
+  commitRenameClip,
+  isEditingClip,
   isPasteStackEnabled,
+  isPreviewOpen,
   openSettings,
+  pasteSelected,
   pasteStackCount,
   pinboards,
   reorderPinboards,
@@ -185,10 +189,21 @@ export function DrawerHeader(props: DrawerHeaderProps) {
           testID="drawer-search-input"
           placeholder={t("drawer.searchPlaceholder")}
           value={searchQuery()}
+          submitBehavior="submit"
           leadingIcon={
             <Image src={SEARCH_ICON_SVG} class="size-4 tint-muted-foreground" />
           }
+          onFocus={() => {
+            if (isEditingClip()) {
+              void commitRenameClip();
+            }
+          }}
           onChangeText={(text) => setSearchQuery(text)}
+          onSubmit={() => {
+            if (!isEditingClip() && !isPreviewOpen()) {
+              void pasteSelected();
+            }
+          }}
           class="w-64 shrink-0"
         />
 

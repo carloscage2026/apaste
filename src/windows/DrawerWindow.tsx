@@ -22,6 +22,7 @@ import {
   closeDrawer,
   errorMessage,
   isDrawerOpen,
+  isEditingClip,
   isPreviewOpen,
   setStatusMessage,
   statusMessage,
@@ -67,13 +68,12 @@ export function DrawerWindow() {
   const pinboardDialogOpen = signal(false);
   const editingPinboard = signal<Pinboard | null>(null);
   const deletingPinboard = signal<Pinboard | null>(null);
-  const editingClipId = signal<string | null>(null);
   let hadFocus = false;
 
   const hasOpenModal = () =>
     pinboardDialogOpen() ||
     deletingPinboard() !== null ||
-    editingClipId() !== null;
+    isEditingClip();
 
   const targetPlacement = computed(() => {
     const all = displays();
@@ -95,7 +95,6 @@ export function DrawerWindow() {
       pinboardDialogOpen.set(false);
       editingPinboard.set(null);
       deletingPinboard.set(null);
-      editingClipId.set(null);
       return;
     }
     const { bounds } = targetPlacement();
@@ -259,10 +258,7 @@ export function DrawerWindow() {
 
         <CardStrip
           suppressEscape={pinboardDialogOpen() || deletingPinboard() !== null}
-          editingClipId={editingClipId()}
           onFocusSearch={() => searchInputRef?.focus()}
-          onStartRenameClip={(clipId) => editingClipId.set(clipId)}
-          onEndRenameClip={() => editingClipId.set(null)}
         />
 
         <If when={activeToastMessage()}>
@@ -299,9 +295,7 @@ export function DrawerWindow() {
           )}
         </If>
 
-        <QuickPreview
-          onStartRenameClip={(clipId) => editingClipId.set(clipId)}
-        />
+        <QuickPreview />
 
         <PinboardDialog
           open={pinboardDialogOpen()}

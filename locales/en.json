@@ -67,6 +67,7 @@
     "renamePlaceholder": "Enter a searchable custom name...",
     "renameClear": "Clear Name",
     "renameSave": "Save Name",
+    "renameCancel": "Cancel Rename",
     "delete": "Delete",
     "chars": "%{count} chars",
     "lines": "%{count} lines",

@@ -67,6 +67,7 @@
     "renamePlaceholder": "输入便于搜索的自定义名称…",
     "renameClear": "清除名称",
     "renameSave": "保存名称",
+    "renameCancel": "取消命名",
     "delete": "删除",
     "chars": "%{count} 个字符",
     "lines": "%{count} 行",

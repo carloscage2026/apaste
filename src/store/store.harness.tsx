@@ -8,6 +8,7 @@ import {
   addIgnoredApp,
   appSettings,
   assignToPinboard,
+  cancelRenameClip,
   clearError,
   clearHistory,
   clearPasteStack,
@@ -16,10 +17,12 @@ import {
   clipTotal,
   closeDrawer,
   closePreview,
+  commitRenameClip,
   copyClip,
   createPinboard,
   deleteClip,
   deletePinboard,
+  editingClipId,
   engineRevision,
   errorMessage,
   getMediaDataUrl,
@@ -27,9 +30,11 @@ import {
   ingestTestClip,
   initEngine,
   isDrawerOpen,
+  isEditingClip,
   isPasteStackEnabled,
   isPreviewOpen,
   isRecordingShortcut,
+  isSavingRename,
   isSyncingS3,
   isTestingS3,
   loadMediaDataUrl,
@@ -50,9 +55,11 @@ import {
   removeFromPasteStack,
   removeIgnoredApp,
   renameClip,
+  renameDraft,
   s3Config,
   s3TestResult,
   saveS3Config,
+  scrollToLatestSeq,
   searchQuery,
   selectIndex,
   selectNext,
@@ -62,11 +69,13 @@ import {
   selectedType,
   setActivePinboard,
   setRecordingShortcut,
+  setRenameDraft,
   setSearchQuery,
   setSelectedType,
   setShortcutRegistrationStatus,
   setUpdateState,
   shortcutRegistrationStatus,
+  startRenameClip,
   statusMessage,
   syncIfRevisionChanged,
   syncStatus,
@@ -119,6 +128,11 @@ function StoreHarness() {
       pinboards,
       previewClip,
       isPreviewOpen,
+      editingClipId,
+      isEditingClip,
+      renameDraft,
+      isSavingRename,
+      scrollToLatestSeq,
       isDrawerOpen,
       statusMessage,
       errorMessage,
@@ -346,7 +360,7 @@ function StoreHarness() {
           {`Clips: ${clipItems().length}/${clipTotal()} | Rev: ${engineRevision()} | SelectedIdx: ${selectedIndex()} | SelectedTitle: ${selectedClip()?.title ?? "none"}`}
         </Text>
         <Text testID="status-filters">
-          {`Query: "${searchQuery()}" | Type: ${selectedType()} | Board: ${activePinboardId()} | Drawer: ${isDrawerOpen()} | Preview: ${isPreviewOpen()}:${previewClip()?.title ?? "none"}`}
+          {`Query: "${searchQuery()}" | Type: ${selectedType()} | Board: ${activePinboardId()} | Drawer: ${isDrawerOpen()} | Preview: ${isPreviewOpen()}:${previewClip()?.title ?? "none"} | Edit: ${isEditingClip()}:${editingClipId() ?? "none"}:${renameDraft()} | ScrollSeq: ${scrollToLatestSeq()}`}
         </Text>
         <Text testID="status-pinboards">
           {`Pinboards: ${pinboards().map((b) => `${b.name}:${b.item_count}`).join(",")}`}
@@ -464,6 +478,39 @@ function StoreHarness() {
           testID="btn-s3-sync"
           title="Sync S3"
           onPress={() => void triggerSyncNow()}
+        />
+        <Button
+          testID="btn-start-rename-1"
+          title="Start Rename 1"
+          onPress={() => {
+            const second = clipItems()[1];
+            if (second) startRenameClip(second.id);
+          }}
+        />
+        <Button
+          testID="btn-set-rename-draft"
+          title="Set Draft"
+          onPress={() => setRenameDraft("Store Session Alias")}
+        />
+        <Button
+          testID="btn-clear-rename-draft"
+          title="Clear Draft"
+          onPress={() => setRenameDraft("")}
+        />
+        <Button
+          testID="btn-commit-rename"
+          title="Commit Rename"
+          onPress={() => void commitRenameClip()}
+        />
+        <Button
+          testID="btn-cancel-rename-wrong"
+          title="Cancel Wrong"
+          onPress={() => cancelRenameClip("non-matching-id")}
+        />
+        <Button
+          testID="btn-cancel-rename"
+          title="Cancel Rename"
+          onPress={() => cancelRenameClip()}
         />
       </View>
     </Scroll>

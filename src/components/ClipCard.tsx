@@ -1,20 +1,26 @@
-import { effect, Image, locale, platform, signal, Text, View } from "nsh";
+import { cleanup, effect, Image, locale, platform, Text, View } from "nsh";
+import type { InputRef } from "nsh";
 import { ContextMenu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
 import { t } from "nsh/i18n";
 import type { ClipItem } from "../store";
 import {
   assignToPinboard,
+  cancelRenameClip,
+  commitRenameClip,
   copyClip,
   deleteClip,
   getMediaDataUrl,
+  isSavingRename,
   loadMediaDataUrl,
   openPreview,
   pasteClip,
   pinboards,
   pushToPasteStack,
   removeFromPinboard,
-  renameClip,
+  renameDraft,
   selectIndex,
+  setRenameDraft,
+  startRenameClip,
   togglePinClip,
 } from "../store";
 import { Badge, Button, Input } from "../ui";
@@ -33,6 +39,12 @@ const EYE_ICON_SVG =
 
 const PENCIL_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z'/%3E%3C/svg%3E";
+
+const CHECK_ICON_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E";
+
+const CLOSE_ICON_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 6 6 18'/%3E%3Cpath d='m6 6 12 12'/%3E%3C/svg%3E";
 
 const TRASH_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h18'/%3E%3Cpath d='M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6'/%3E%3Cpath d='M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'/%3E%3C/svg%3E";
@@ -83,40 +95,63 @@ function quickShortcutLabel(index: number): string {
  */
 export function ClipCard(props: ClipCardProps) {
   let lastPressAt = 0;
-  let renameCommitted = false;
-  const renameDraft = signal("");
-  const savingRename = signal(false);
+  let renameInputRef: InputRef | undefined;
+  let inputCurrentlyFocused = false;
+  let pendingRenameAfterMenuClose = false;
+  let menuCloseFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+
+  cleanup(() => {
+    if (menuCloseFallbackTimer !== undefined) {
+      clearTimeout(menuCloseFallbackTimer);
+      menuCloseFallbackTimer = undefined;
+    }
+  });
 
   const thumbPath = () => props.clip.thumb_path ?? props.clip.blob_path;
   const imageDataUrl = () => getMediaDataUrl(thumbPath());
 
   effect(() => {
-    if (props.isEditingTitle) {
-      renameDraft.set(props.clip.custom_title ?? "");
-      renameCommitted = false;
-      savingRename.set(false);
-    }
-  });
-
-  async function commitInlineRename() {
-    if (renameCommitted || savingRename()) {
+    if (!props.isEditingTitle) {
+      renameInputRef = undefined;
+      inputCurrentlyFocused = false;
       return;
     }
-    renameCommitted = true;
-    savingRename.set(true);
-    try {
-      await renameClip(props.clip.id, renameDraft());
-    } finally {
-      savingRename.set(false);
+
+    inputCurrentlyFocused = false;
+
+    const focusIfNeeded = () => {
+      if (props.isEditingTitle && !inputCurrentlyFocused) {
+        renameInputRef?.focus();
+      }
+    };
+    const t0 = setTimeout(focusIfNeeded, 0);
+    const t1 = setTimeout(focusIfNeeded, 40);
+    const t2 = setTimeout(focusIfNeeded, 100);
+    cleanup(() => {
+      clearTimeout(t0);
+      clearTimeout(t1);
+      clearTimeout(t2);
+    });
+  });
+
+  const triggerStartRename = () => {
+    if (props.onStartRename) {
+      props.onStartRename(props.clip.id);
+    } else {
+      startRenameClip(props.clip.id);
+    }
+  };
+
+  async function commitInlineRename() {
+    const clipId = props.clip.id;
+    const ok = await commitRenameClip(clipId);
+    if (ok) {
       props.onEndRename?.();
     }
   }
 
   function cancelInlineRename() {
-    if (renameCommitted) {
-      return;
-    }
-    renameCommitted = true;
+    cancelRenameClip(props.clip.id);
     props.onEndRename?.();
   }
 
@@ -206,6 +241,7 @@ export function ClipCard(props: ClipCardProps) {
     <View
       testID={props.testID ?? `clip-card-${props.index}`}
       role="button"
+      focusable={!props.isEditingTitle}
       accessibilityLabel={props.clip.title}
       accessibilityState={{ selected: props.selected }}
       onPress={(e) => {
@@ -261,10 +297,10 @@ export function ClipCard(props: ClipCardProps) {
                     }
                     variant="ghost"
                     size="icon"
+                    focusable={false}
                     accessibilityLabel={t("card.rename")}
                     onPress={() => {
-                      handleSelect();
-                      props.onStartRename?.(props.clip.id);
+                      triggerStartRename();
                     }}
                     class="size-5 shrink-0 rounded-(--radius-inset) p-0 hover:bg-primary-foreground/15"
                   >
@@ -294,28 +330,71 @@ export function ClipCard(props: ClipCardProps) {
             </View>
           }
         >
-          <Input
-            testID={props.testID ? `${props.testID}-rename-input` : undefined}
-            size="sm"
-            clearable={false}
-            autoFocus
-            selectTextOnFocus
-            placeholder={t("card.renamePlaceholder")}
-            value={renameDraft()}
-            disabled={savingRename()}
-            onChangeText={(text) => renameDraft.set(text)}
-            onSubmit={() => void commitInlineRename()}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                cancelInlineRename();
+          <View
+            testID={props.testID ? `${props.testID}-rename-box` : undefined}
+            class="flex-row items-center gap-1"
+          >
+            <Input
+              ref={(node) => {
+                renameInputRef = node;
+              }}
+              testID={props.testID ? `${props.testID}-rename-input` : undefined}
+              size="sm"
+              clearable={false}
+              autoFocus
+              selectTextOnFocus
+              submitBehavior="submit"
+              maxLength={120}
+              placeholder={t("card.renamePlaceholder")}
+              value={renameDraft()}
+              disabled={isSavingRename()}
+              onFocus={() => {
+                inputCurrentlyFocused = true;
+              }}
+              onBlur={() => {
+                inputCurrentlyFocused = false;
+              }}
+              onChangeText={(text) => {
+                setRenameDraft(text);
+              }}
+              onSubmit={() => void commitInlineRename()}
+              class="min-w-0 flex-1"
+            />
+            <Button
+              testID={
+                props.testID ? `${props.testID}-rename-save-btn` : undefined
               }
-            }}
-            onBlur={() => {
-              if (!renameCommitted && props.isEditingTitle) {
-                cancelInlineRename();
+              variant="ghost"
+              size="icon"
+              focusable={false}
+              disabled={isSavingRename()}
+              accessibilityLabel={t("card.renameSave")}
+              onPress={() => void commitInlineRename()}
+              class="size-6 shrink-0 rounded-(--radius-inset) bg-primary-foreground/15 p-0 hover:bg-primary-foreground/25"
+            >
+              <Image
+                src={CHECK_ICON_SVG}
+                class="size-3.5 tint-primary-foreground"
+              />
+            </Button>
+            <Button
+              testID={
+                props.testID ? `${props.testID}-rename-cancel-btn` : undefined
               }
-            }}
-          />
+              variant="ghost"
+              size="icon"
+              focusable={false}
+              disabled={isSavingRename()}
+              accessibilityLabel={t("card.renameCancel")}
+              onPress={() => cancelInlineRename()}
+              class="size-6 shrink-0 rounded-(--radius-inset) p-0 hover:bg-primary-foreground/20"
+            >
+              <Image
+                src={CLOSE_ICON_SVG}
+                class="size-3.5 tint-primary-foreground/90"
+              />
+            </Button>
+          </View>
         </If>
 
         <If when={props.clip.custom_title || props.clip.source_app_name}>
@@ -536,6 +615,16 @@ export function ClipCard(props: ClipCardProps) {
     <ContextMenu
       popupClass="min-w-48 rounded-(--radius) border border-border bg-popover p-1 shadow-lg"
       trigger={cardSurface}
+      onClose={() => {
+        if (pendingRenameAfterMenuClose) {
+          pendingRenameAfterMenuClose = false;
+          if (menuCloseFallbackTimer !== undefined) {
+            clearTimeout(menuCloseFallbackTimer);
+            menuCloseFallbackTimer = undefined;
+          }
+          triggerStartRename();
+        }
+      }}
     >
       <MenuItem
         class={MENU_ITEM_CLASS}
@@ -579,8 +668,17 @@ export function ClipCard(props: ClipCardProps) {
         <MenuItem
           class={MENU_ITEM_CLASS}
           onSelect={() => {
-            handleSelect();
-            props.onStartRename?.(props.clip.id);
+            pendingRenameAfterMenuClose = true;
+            if (menuCloseFallbackTimer !== undefined) {
+              clearTimeout(menuCloseFallbackTimer);
+            }
+            menuCloseFallbackTimer = setTimeout(() => {
+              menuCloseFallbackTimer = undefined;
+              if (pendingRenameAfterMenuClose) {
+                pendingRenameAfterMenuClose = false;
+                triggerStartRename();
+              }
+            }, 60);
           }}
         >
           <Text class="text-xs font-medium text-popover-foreground">

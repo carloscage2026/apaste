@@ -34,12 +34,48 @@ describe("src/store reactive state management", () => {
 
     await app.press("id:btn-drawer-open");
     await app.press("id:btn-preview-open");
+    expect(app.texts().some((line) => line.includes("SelectedIdx: 0"))).toBe(true);
     expect(app.texts().some((line) => line.includes("Drawer: true | Preview: true:"))).toBe(
       true,
     );
     await app.press("id:btn-drawer-close");
     expect(app.texts().some((line) => line.includes("Drawer: false | Preview: false:none"))).toBe(
       true,
+    );
+
+    // 3b. Store-managed inline rename session: scoped cancel, draft persistence across refresh, commit
+    await app.press("id:btn-start-rename-1");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Edit: true:")),
+    );
+    await app.press("id:btn-set-rename-draft");
+    expect(
+      app.texts().some((line) => line.includes("Store Session Alias")),
+    ).toBe(true);
+    // Cancel for another clip ID must NOT close the active session
+    await app.press("id:btn-cancel-rename-wrong");
+    expect(app.texts().some((line) => line.includes("Edit: true:"))).toBe(true);
+    // Background refreshClips must preserve in-progress rename draft
+    await app.press("id:btn-refresh-clips");
+    expect(
+      app.texts().some((line) => line.includes("Store Session Alias")),
+    ).toBe(true);
+    await app.press("id:btn-commit-rename");
+    await app.waitUntil(() => {
+      const lines = app.texts();
+      return (
+        lines.some((line) => line.includes("Edit: false:none:")) &&
+        lines.some((line) => line.includes("SelectedTitle: Store Session Alias"))
+      );
+    });
+    // Clearing draft restores original title so downstream type-filter checks see the link URL
+    await app.press("id:btn-start-rename-1");
+    await app.press("id:btn-clear-rename-draft");
+    await app.press("id:btn-commit-rename");
+    await app.waitUntil(() =>
+      app.texts().some((line) =>
+        line.includes("SelectedTitle: https://nsh.dev/docs/getting-started"),
+      ),
     );
 
     // 4. FTS5 search (English + Chinese trigram) and selection reset

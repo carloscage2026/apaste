@@ -95,7 +95,7 @@ export function Input(props: InputProps) {
 
       <View
         testID={props.testID ? `${props.testID}-container` : undefined}
-        class="flex-row items-center border border-input bg-surface-elevated transition-colors focus-within:border-ring focus-within:outline-2 focus-within:outline-ring/30"
+        class="min-w-0 flex-row items-center border border-input bg-surface-elevated transition-colors focus-within:border-ring focus-within:outline-2 focus-within:outline-ring/30"
         classList={{
           "min-h-9 gap-2 rounded-(--radius) px-3": props.size !== "sm",
           "min-h-6 gap-1 rounded-(--radius-inset) px-2": props.size === "sm",
@@ -133,7 +133,7 @@ export function Input(props: InputProps) {
           onFocus={props.onFocus}
           onBlur={props.onBlur}
           onKeyDown={props.onKeyDown}
-          class="flex-1 text-foreground placeholder:text-muted-foreground selection:bg-primary/25 caret-primary"
+          class="min-w-0 flex-1 text-foreground placeholder:text-muted-foreground selection:bg-primary/25 caret-primary"
           classList={{
             "py-1.5 text-sm": props.size !== "sm",
             "py-0.5 text-xs": props.size === "sm",

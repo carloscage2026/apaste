@@ -212,10 +212,11 @@ describe("src/components drawer & paste UX", () => {
     );
 
     // Card 1 is the color clip (#2563EB). Click header rename icon -> inline input appears.
+    // Press physical Enter key (not only app.submit) to ensure keymap does not swallow Enter.
     await app.press("id:clip-card-1-rename-btn");
     await app.waitFor("id:clip-card-1-rename-input");
     await app.type("id:clip-card-1-rename-input", "品牌主色 Brand Primary");
-    await app.submit("id:clip-card-1-rename-input");
+    await app.keyboard.press("enter");
     await app.waitFor("id:clip-card-1-rename-input", { state: "gone" });
 
     // Order must stay intact: Card 1 is STILL the color clip, now showing custom title
@@ -248,7 +249,7 @@ describe("src/components drawer & paste UX", () => {
     await app.press("id:clip-card-1-rename-btn");
     await app.waitFor("id:clip-card-1-rename-input");
     await app.clear("id:clip-card-1-rename-input");
-    await app.submit("id:clip-card-1-rename-input");
+    await app.keyboard.press("enter");
     await app.waitFor("id:clip-card-1-rename-input", { state: "gone" });
     await app.waitUntil(() => !app.shows("id:clip-card-1-custom-title"));
 
@@ -271,6 +272,186 @@ describe("src/components drawer & paste UX", () => {
     await app.waitUntil(() =>
       app.texts().some((line) => line.includes("Clips: 5 |")),
     );
+  });
+
+  test("supports renaming non-latest records in a Pinboard via pencil, Save/Cancel buttons, ContextMenu, QuickPreview, F2, and blur auto-save without poll overwrite", async () => {
+    const app = await open("./drawer.harness.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 760,
+      locale: "en-US",
+    });
+
+    await app.press("id:btn-seed");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Ready: true | Clips: 6")),
+    );
+
+    // Create Work pinboard containing 3 non-latest clips and switch to it
+    await app.press("id:btn-seed-pinboard");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 3 |") && !line.includes("ActiveBoard: all"),
+      ),
+    );
+
+    // 1. Rename non-latest record (card 1) in Pinboard via pencil icon + physical Enter
+    await app.press("id:clip-card-1-rename-btn");
+    await app.waitFor("id:clip-card-1-rename-input");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(app.shows("id:clip-card-1-rename-input")).toBe(true);
+    await app.type("id:clip-card-1-rename-input", "Docs Link Alias");
+    // Background refreshClips while editing must NOT overwrite typed draft
+    await app.press("id:btn-refresh-clips");
+    expect(app.value("id:clip-card-1-rename-input")).toBe("Docs Link Alias");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:clip-card-1-rename-input", { state: "gone" });
+    await app.waitFor("id:clip-card-1-custom-title");
+    expect(app.texts()).toContain("Docs Link Alias");
+
+    // 2. Rename non-latest record (card 2) via ✓ Save button, then test × Cancel button discards edits
+    await app.press("id:clip-card-2-rename-btn");
+    await app.waitFor("id:clip-card-2-rename-input");
+    await app.type("id:clip-card-2-rename-input", "Rust Main Snippet");
+    await app.press("id:clip-card-2-rename-save-btn");
+    await app.waitFor("id:clip-card-2-rename-input", { state: "gone" });
+    await app.waitFor("id:clip-card-2-custom-title");
+    expect(app.texts()).toContain("Rust Main Snippet");
+
+    await app.press("id:clip-card-2-rename-btn");
+    await app.waitFor("id:clip-card-2-rename-input");
+    await app.clear("id:clip-card-2-rename-input");
+    await app.type("id:clip-card-2-rename-input", "Should Be Discarded");
+    await app.press("id:clip-card-2-rename-cancel-btn");
+    await app.waitFor("id:clip-card-2-rename-input", { state: "gone" });
+    expect(app.texts()).toContain("Rust Main Snippet");
+    expect(app.texts()).not.toContain("Should Be Discarded");
+
+    // 3. F2 renames currently selected non-latest card (card 2) and blur auto-saves
+    await app.keyboard.press("f2");
+    await app.waitFor("id:clip-card-2-rename-input");
+    await app.clear("id:clip-card-2-rename-input");
+    await app.type("id:clip-card-2-rename-input", "Auto Saved Alias");
+    await app.press("id:clip-card-0");
+    await app.waitFor("id:clip-card-2-rename-input", { state: "gone" });
+    await app.waitUntil(() => app.texts().includes("Auto Saved Alias"));
+
+    // 4. QuickPreview -> Rename opens inline rename on card 1 and saves
+    await app.press("id:clip-card-1-preview-btn");
+    await app.waitFor("id:quick-preview-dialog");
+    await app.press("id:preview-rename-btn");
+    await app.waitFor("id:quick-preview-dialog", { state: "gone" });
+    await app.waitFor("id:clip-card-1-rename-input");
+    await app.clear("id:clip-card-1-rename-input");
+    await app.type("id:clip-card-1-rename-input", "Preview Renamed Link");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:clip-card-1-rename-input", { state: "gone" });
+    await app.waitUntil(() => app.texts().includes("Preview Renamed Link"));
+
+    // 5. Right-click ContextMenu -> Rename on non-latest card 2 opens inline rename cleanly
+    await app.rightClick("id:clip-card-2");
+    await app.waitFor("text:Rename");
+    await app.press("text:Rename");
+    await app.waitFor("id:clip-card-2-rename-input");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:clip-card-2-rename-input", { state: "gone" });
+
+    // 6. Pressing physical Enter inside PinboardDialog creates a pinboard
+    await app.press("id:drawer-pinboard-tabs-add");
+    await app.waitFor("id:pinboard-dialog");
+    await app.type("id:pinboard-name-input", "Enter Saved Board");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:pinboard-dialog", { state: "gone" });
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Enter Saved Board")),
+    );
+  });
+
+  test("resets selection to index 0 and scrolls back to the latest record on openDrawer while preserving active pinboard/filter", async () => {
+    const app = await open("./drawer.harness.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 760,
+      locale: "en-US",
+    });
+
+    await app.press("id:btn-seed");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Ready: true | Clips: 6")),
+    );
+    await app.press("id:btn-seed-many");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Ready: true | Clips: 12")),
+    );
+
+    // Select a non-zero card & scroll strip far to the right
+    await app.keyboard.press("right");
+    await app.keyboard.press("right");
+    await app.keyboard.press("right");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Selected: 3:")),
+    );
+    await app.scroll("id:drawer-card-list", 1400);
+
+    // Re-open drawer -> must reset selection to 0 and scroll clip-card-0 back into view
+    await app.press("id:btn-open-drawer-win");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Selected: 0:text") && line.includes("DrawerWin: true"),
+      ),
+    );
+    await app.waitUntil(() => {
+      const box = app.layout("id:drawer-panel-frame >> id:clip-card-0");
+      return box !== null && !box.clipped;
+    });
+
+    // Even when selectedIndex is ALREADY 0, scrolling right then closing & re-opening must snap back to card 0
+    await app.scroll("id:drawer-panel-frame >> id:drawer-card-list", 1400);
+    await app.press("id:btn-close-drawer-win");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("DrawerWin: false")),
+    );
+    await app.press("id:btn-ingest-newest");
+    await app.press("id:btn-open-drawer-win");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 13 |") &&
+          line.includes("Selected: 0:text") &&
+          line.includes("DrawerWin: true"),
+      ),
+    );
+    await app.waitUntil(() => {
+      const box = app.layout("id:drawer-panel-frame >> id:clip-card-0");
+      return box !== null && !box.clipped;
+    });
+    expect(app.texts()).toContain("Brand new latest clip");
+
+    // Preserve active pinboard on re-open while resetting selection to index 0 within that pinboard
+    await app.press("id:btn-seed-pinboard");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 3 |") && !line.includes("ActiveBoard: all"),
+      ),
+    );
+    await app.press("id:drawer-panel-frame >> id:clip-card-2");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("Selected: 2:")),
+    );
+    await app.press("id:btn-close-drawer-win");
+    await app.press("id:btn-open-drawer-win");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Selected: 0:") &&
+          !line.includes("ActiveBoard: all") &&
+          line.includes("DrawerWin: true"),
+      ),
+    );
+    await app.press("id:btn-close-drawer-win");
   });
 
   test("supports adding, dragging to reorder, and confirming deletion of pinboards in the drawer", async () => {

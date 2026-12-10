@@ -1,4 +1,4 @@
-import { effect, Image, locale, Scroll, Text, View } from "nsh";
+import { cleanup, effect, Image, locale, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import {
   closePreview,
@@ -8,6 +8,7 @@ import {
   pasteClip,
   previewClip,
   pushToPasteStack,
+  startRenameClip,
 } from "../store";
 import { Badge, Button, Dialog } from "../ui";
 import {
@@ -29,6 +30,14 @@ export interface QuickPreviewProps {
  * actions for the currently previewed {@link ClipItem}.
  */
 export function QuickPreview(props: QuickPreviewProps) {
+  let renameDelayTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    if (renameDelayTimer !== undefined) {
+      clearTimeout(renameDelayTimer);
+      renameDelayTimer = undefined;
+    }
+  });
+
   const fullMediaPath = () => {
     const clip = previewClip();
     if (!clip) {
@@ -210,19 +219,24 @@ export function QuickPreview(props: QuickPreviewProps) {
                   title={t("card.addToStack")}
                   onPress={() => void pushToPasteStack(clip().id)}
                 />
-                <If when={props.onStartRenameClip !== undefined}>
-                  <Button
-                    testID="preview-rename-btn"
-                    variant="secondary"
-                    size="sm"
-                    title={t("card.rename")}
-                    onPress={() => {
-                      const id = clip().id;
-                      closePreview();
+                <Button
+                  testID="preview-rename-btn"
+                  variant="secondary"
+                  size="sm"
+                  title={t("card.rename")}
+                  onPress={() => {
+                    const id = clip().id;
+                    closePreview();
+                    if (renameDelayTimer !== undefined) {
+                      clearTimeout(renameDelayTimer);
+                    }
+                    renameDelayTimer = setTimeout(() => {
+                      renameDelayTimer = undefined;
+                      startRenameClip(id);
                       props.onStartRenameClip?.(id);
-                    }}
-                  />
-                </If>
+                    }, 40);
+                  }}
+                />
               </View>
 
               <View class="flex-row items-center gap-2">

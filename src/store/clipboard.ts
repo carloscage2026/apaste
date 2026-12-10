@@ -33,6 +33,11 @@ const _activePinboardId = signal<string>("all");
 const _selectedIndex = signal<number>(0);
 const _pinboards = signal<Pinboard[]>([]);
 const _previewItemId = signal<string | null>(null);
+const _editingClipId = signal<string | null>(null);
+const _renameDraft = signal<string>("");
+const _renameInitialTitle = signal<string>("");
+const _isSavingRename = signal<boolean>(false);
+const _scrollToLatestSeq = signal<number>(0);
 const _drawerOpen = signal<boolean>(false);
 const _settingsOpen = signal<boolean>(false);
 const _capturedTargetHint = signal<string | null>(null);
@@ -59,10 +64,12 @@ const _previewClip = computed<ClipItem | null>(() => {
 });
 
 const _isPreviewOpen = computed<boolean>(() => _previewClip() !== null);
+const _isEditingClip = computed<boolean>(() => _editingClipId() !== null);
 
 const pendingMediaLoads = new Map<string, Promise<string | null>>();
 let querySeq = 0;
 let lastExternalDismissAt = 0;
+let selectionTouchedSinceOpen = false;
 
 function clampIndex(idx: number, length: number): number {
   if (length <= 0 || !Number.isFinite(idx)) {
@@ -166,6 +173,31 @@ export function previewClip(): ClipItem | null {
 /** Computed accessor indicating whether Quick Preview is currently visible. */
 export function isPreviewOpen(): boolean {
   return _isPreviewOpen();
+}
+
+/** Clip ID currently undergoing inline title renaming, or `null`. */
+export function editingClipId(): string | null {
+  return _editingClipId();
+}
+
+/** Computed accessor indicating whether any clip is currently being renamed inline. */
+export function isEditingClip(): boolean {
+  return _isEditingClip();
+}
+
+/** Current draft text for the active inline clip rename session. */
+export function renameDraft(): string {
+  return _renameDraft();
+}
+
+/** Whether an inline clip rename save request is currently in flight. */
+export function isSavingRename(): boolean {
+  return _isSavingRename();
+}
+
+/** Monotonic counter incremented whenever the card strip should snap back to index `0`. */
+export function scrollToLatestSeq(): number {
+  return _scrollToLatestSeq();
 }
 
 /** Whether the bottom clipboard drawer is currently open. */
@@ -276,6 +308,11 @@ export async function initEngine(dataDir?: string): Promise<InitInfo | null> {
       _activePinboardId.set("all");
       _selectedIndex.set(0);
       _previewItemId.set(null);
+      _editingClipId.set(null);
+      _renameDraft.set("");
+      _renameInitialTitle.set("");
+      _isSavingRename.set(false);
+      _scrollToLatestSeq.update((n) => n + 1);
       _mediaCache.set({});
       _errorMessage.set(null);
     });
@@ -350,6 +387,16 @@ export async function refreshClips(): Promise<void> {
       if (previewId && !result.items.some((item) => item.id === previewId)) {
         _previewItemId.set(null);
       }
+      const editingId = _editingClipId();
+      if (
+        editingId &&
+        !_isSavingRename() &&
+        !result.items.some((item) => item.id === editingId)
+      ) {
+        _editingClipId.set(null);
+        _renameDraft.set("");
+        _renameInitialTitle.set("");
+      }
       _errorMessage.set(null);
     });
   } catch (err) {
@@ -409,72 +456,218 @@ export async function syncIfRevisionChanged(): Promise<boolean> {
   }
 }
 
+function clearRenameState(): void {
+  _editingClipId.set(null);
+  _renameDraft.set("");
+  _renameInitialTitle.set("");
+  _isSavingRename.set(false);
+}
+
+function flushRenameIfDirty(): void {
+  const activeId = _editingClipId();
+  if (!activeId || _isSavingRename()) {
+    return;
+  }
+  const draft = _renameDraft();
+  const initial = _renameInitialTitle();
+  batch(() => {
+    clearRenameState();
+  });
+  if (draft.trim() !== initial.trim()) {
+    void renameClip(activeId, draft, { preserveSelection: true });
+  }
+}
+
+/** Starts inline renaming for `clipId` (defaults to the currently selected clip). */
+export function startRenameClip(clipId?: string): boolean {
+  if (_isSavingRename()) {
+    return false;
+  }
+  const list = _items();
+  const targetId = clipId ?? _selectedClip()?.id ?? null;
+  if (!targetId) {
+    return false;
+  }
+  const idx = list.findIndex((item) => item.id === targetId);
+  if (idx < 0) {
+    return false;
+  }
+  const target = list[idx];
+  if (!target) {
+    return false;
+  }
+
+  const prevId = _editingClipId();
+  if (prevId === target.id) {
+    return true;
+  }
+
+  const prevDraft = _renameDraft();
+  const prevInitial = _renameInitialTitle();
+  const shouldSavePrev =
+    prevId !== null && prevDraft.trim() !== prevInitial.trim();
+
+  selectionTouchedSinceOpen = true;
+  batch(() => {
+    _previewItemId.set(null);
+    _selectedIndex.set(idx);
+    _editingClipId.set(target.id);
+    _renameInitialTitle.set(target.custom_title ?? "");
+    _renameDraft.set(target.custom_title ?? "");
+    _isSavingRename.set(false);
+  });
+
+  if (shouldSavePrev && prevId) {
+    void renameClip(prevId, prevDraft, { preserveSelection: true });
+  }
+  return true;
+}
+
+/** Updates the draft text of the active inline clip rename session. */
+export function setRenameDraft(value: string): void {
+  if (_editingClipId() === null || _isSavingRename()) {
+    return;
+  }
+  _renameDraft.set(value);
+}
+
+/** Cancels inline renaming (optionally scoped to `clipId` so stale blurs cannot close another card). */
+export function cancelRenameClip(clipId?: string): void {
+  const activeId = _editingClipId();
+  if (!activeId || (clipId !== undefined && activeId !== clipId)) {
+    return;
+  }
+  batch(() => {
+    clearRenameState();
+  });
+}
+
+/** Commits the active inline clip rename session (skipping redundant writes when unchanged). */
+export async function commitRenameClip(clipId?: string): Promise<boolean> {
+  const activeId = _editingClipId();
+  if (!activeId || (clipId !== undefined && activeId !== clipId)) {
+    return false;
+  }
+  if (_isSavingRename()) {
+    return false;
+  }
+
+  const draft = _renameDraft();
+  const initial = _renameInitialTitle();
+  if (draft.trim() === initial.trim()) {
+    cancelRenameClip(activeId);
+    return true;
+  }
+
+  _isSavingRename.set(true);
+  try {
+    const ok = await renameClip(activeId, draft);
+    if (ok && _editingClipId() === activeId) {
+      batch(() => {
+        _editingClipId.set(null);
+        _renameDraft.set("");
+        _renameInitialTitle.set("");
+      });
+    }
+    return ok;
+  } finally {
+    _isSavingRename.set(false);
+  }
+}
+
 /** Updates the search query, resets selection to index `0`, and refreshes clips. */
 export function setSearchQuery(q: string): void {
+  flushRenameIfDirty();
   batch(() => {
     _searchQuery.set(q);
     _selectedIndex.set(0);
+    _scrollToLatestSeq.update((n) => n + 1);
   });
   void refreshClips();
 }
 
 /** Updates the content type filter, resets selection to index `0`, and refreshes clips. */
 export function setSelectedType(t: ClipTypeFilter): void {
+  flushRenameIfDirty();
   batch(() => {
     _selectedType.set(t);
     _selectedIndex.set(0);
+    _scrollToLatestSeq.update((n) => n + 1);
   });
   void refreshClips();
 }
 
 /** Selects `"all"` (Clipboard History) or a specific pinboard UUID, resets selection, and refreshes clips. */
 export function setActivePinboard(id: string): void {
+  flushRenameIfDirty();
   const nextId = id.trim().length > 0 ? id : "all";
   batch(() => {
     _activePinboardId.set(nextId);
     _selectedIndex.set(0);
+    _scrollToLatestSeq.update((n) => n + 1);
   });
   void refreshClips();
 }
 
 /** Sets the selected card index, clamped cleanly to `[0, items.length - 1]`. */
 export function selectIndex(idx: number): void {
-  _selectedIndex.set(clampIndex(idx, _items().length));
+  selectionTouchedSinceOpen = true;
+  const items = _items();
+  const nextIdx = clampIndex(idx, items.length);
+  const activeEditId = _editingClipId();
+  const nextItemId = items[nextIdx]?.id ?? null;
+  if (activeEditId && activeEditId !== nextItemId) {
+    flushRenameIfDirty();
+  }
+  _selectedIndex.set(nextIdx);
 }
 
 /** Advances selection to the next card (clamped to the last item). */
 export function selectNext(): void {
   const len = _items().length;
   if (len <= 0) {
+    selectionTouchedSinceOpen = true;
     _selectedIndex.set(0);
     return;
   }
-  _selectedIndex.update((idx) => clampIndex(idx + 1, len));
+  selectIndex(_selectedIndex() + 1);
 }
 
 /** Moves selection to the previous card (clamped to index `0`). */
 export function selectPrev(): void {
   const len = _items().length;
   if (len <= 0) {
+    selectionTouchedSinceOpen = true;
     _selectedIndex.set(0);
     return;
   }
-  _selectedIndex.update((idx) => clampIndex(idx - 1, len));
+  selectIndex(_selectedIndex() - 1);
 }
 
-/** Opens the bottom drawer and optionally records the foreground target window hint and target display ID. */
+/** Opens the bottom drawer, resets selection and scroll to the latest clip in the current view, and syncs revisions. */
 export function openDrawer(
   targetHint?: string | null,
   displayId?: string | null,
 ): void {
+  selectionTouchedSinceOpen = false;
   batch(() => {
     _capturedTargetHint.set(targetHint ?? null);
     if (displayId !== undefined) {
       _activeDisplayId.set(displayId);
     }
+    clearRenameState();
+    _selectedIndex.set(0);
+    _scrollToLatestSeq.update((n) => n + 1);
     _drawerOpen.set(true);
   });
-  void syncIfRevisionChanged();
+  void syncIfRevisionChanged().then((changed) => {
+    if (changed && _drawerOpen() && !selectionTouchedSinceOpen) {
+      batch(() => {
+        _selectedIndex.set(0);
+        _scrollToLatestSeq.update((n) => n + 1);
+      });
+    }
+  });
 }
 
 /**
@@ -486,12 +679,18 @@ export function wasRecentlyDismissedExternally(windowMs = 250): boolean {
   return lastExternalDismissAt > 0 && Date.now() - lastExternalDismissAt < windowMs;
 }
 
-/** Closes the bottom drawer and dismisses Quick Preview. */
+/** Closes the bottom drawer and dismisses Quick Preview (auto-saving dirty inline rename on external blur). */
 export function closeDrawer(reason: "internal" | "external" = "internal"): void {
   if (reason === "external" && _drawerOpen()) {
     lastExternalDismissAt = Date.now();
   }
+  if (reason === "external") {
+    flushRenameIfDirty();
+  }
   batch(() => {
+    if (reason !== "external") {
+      clearRenameState();
+    }
     _drawerOpen.set(false);
     _previewItemId.set(null);
     _capturedTargetHint.set(null);
@@ -556,6 +755,8 @@ export async function pasteClip(
   const targetHint = _capturedTargetHint();
   if (_drawerOpen()) {
     closeDrawer();
+  } else if (_editingClipId() !== null) {
+    cancelRenameClip();
   }
 
   try {
@@ -660,6 +861,9 @@ export async function deleteClip(itemId: string): Promise<void> {
     if (_previewItemId() === itemId) {
       _previewItemId.set(null);
     }
+    if (_editingClipId() === itemId) {
+      cancelRenameClip(itemId);
+    }
     _errorMessage.set(null);
     if (deleted) {
       await Promise.all([refreshClips(), refreshPinboards(), refreshPasteStack()]);
@@ -670,7 +874,11 @@ export async function deleteClip(itemId: string): Promise<void> {
 }
 
 /** Renames a clip's custom title (or clears it when blank) and refreshes clip lists. */
-export async function renameClip(itemId: string, title: string): Promise<boolean> {
+export async function renameClip(
+  itemId: string,
+  title: string,
+  options?: { preserveSelection?: boolean },
+): Promise<boolean> {
   try {
     const raw = await APasteEngine.renameItem(itemId, title);
     const updated = parseJsonSafe<ClipItem>(raw, "renameClip", reportStoreError, isClipItem);
@@ -683,9 +891,11 @@ export async function renameClip(itemId: string, title: string): Promise<boolean
       _statusMessage.set(cleared ? t("status.nameCleared") : t("status.renamed"));
     });
     await Promise.all([refreshClips(), refreshPasteStack()]);
-    const nextIdx = _items().findIndex((item) => item.id === itemId);
-    if (nextIdx >= 0) {
-      _selectedIndex.set(nextIdx);
+    if (!options?.preserveSelection) {
+      const nextIdx = _items().findIndex((item) => item.id === itemId);
+      if (nextIdx >= 0) {
+        _selectedIndex.set(nextIdx);
+      }
     }
     return true;
   } catch (err) {
@@ -719,7 +929,9 @@ export async function clearHistory(keepPinned: boolean): Promise<number> {
   try {
     const removed = await APasteEngine.clearHistory(keepPinned);
     batch(() => {
+      clearRenameState();
       _selectedIndex.set(0);
+      _scrollToLatestSeq.update((n) => n + 1);
       _previewItemId.set(null);
       _statusMessage.set(t("status.historyCleared", { count: removed }));
       _errorMessage.set(null);
@@ -846,8 +1058,12 @@ export async function deletePinboard(id: string): Promise<void> {
   try {
     const deleted = await APasteEngine.deletePinboard(id);
     if (_activePinboardId() === id) {
-      _activePinboardId.set("all");
-      _selectedIndex.set(0);
+      batch(() => {
+        clearRenameState();
+        _activePinboardId.set("all");
+        _selectedIndex.set(0);
+        _scrollToLatestSeq.update((n) => n + 1);
+      });
     }
     _errorMessage.set(null);
     if (deleted) {

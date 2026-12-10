@@ -4,9 +4,12 @@ import { displays, Window } from "nsh/desktop";
 import type { Pinboard } from "../store";
 import {
   activePinboardId,
+  assignToPinboard,
   clearPasteStack,
   clipItems,
   closeDrawer,
+  createPinboard,
+  editingClipId,
   ingestTestClip,
   initEngine,
   isDrawerOpen,
@@ -19,8 +22,10 @@ import {
   previewClip,
   pushToPasteStack,
   refreshClips,
+  scrollToLatestSeq,
   selectedClip,
   selectedIndex,
+  setActivePinboard,
   setSearchQuery,
   setSelectedType,
 } from "../store";
@@ -52,7 +57,6 @@ function DrawerHarness() {
   const pinboardDialogOpen = signal(false);
   const editingPinboard = signal<Pinboard | null>(null);
   const deletingPinboard = signal<Pinboard | null>(null);
-  const editingClipId = signal<string | null>(null);
   const mountDrawerWindow = signal(false);
 
   const hasOpenModal = () =>
@@ -120,6 +124,44 @@ function DrawerHarness() {
     }
   }
 
+  async function handleSeedPinboard() {
+    const list = clipItems();
+    if (list.length < 4) {
+      return;
+    }
+    const board = await createPinboard("Work", "#2563EB");
+    if (!board) {
+      return;
+    }
+    // Assign 3 clips (including non-latest clips at indices 1, 2, 3)
+    await assignToPinboard(list[1].id, board.id);
+    await assignToPinboard(list[2].id, board.id);
+    await assignToPinboard(list[3].id, board.id);
+    setActivePinboard(board.id);
+  }
+
+  async function handleSeedMany() {
+    const base = Date.now() - 20_000;
+    for (let i = 0; i < 6; i += 1) {
+      await ingestTestClip({
+        text: `Archived clip entry #${i + 1}`,
+        sourceAppId: "com.apple.Notes",
+        sourceAppName: "Notes",
+        createdAt: base - i * 1000,
+      });
+    }
+    await refreshClips();
+  }
+
+  async function handleIngestNewest() {
+    await ingestTestClip({
+      text: "Brand new latest clip",
+      sourceAppId: "com.apple.Terminal",
+      sourceAppName: "Terminal",
+      createdAt: Date.now() + 10_000,
+    });
+  }
+
   const displayBoundsText = () => {
     const target = displays().find((d) => d.primary) ?? displays()[0];
     if (!target) {
@@ -181,10 +223,38 @@ function DrawerHarness() {
             title="Close Drawer Window"
             onPress={() => closeDrawer()}
           />
+          <Button
+            testID="btn-seed-pinboard"
+            variant="secondary"
+            size="sm"
+            title="Seed Work Pinboard"
+            onPress={() => void handleSeedPinboard()}
+          />
+          <Button
+            testID="btn-seed-many"
+            variant="secondary"
+            size="sm"
+            title="Seed Many Clips"
+            onPress={() => void handleSeedMany()}
+          />
+          <Button
+            testID="btn-refresh-clips"
+            variant="secondary"
+            size="sm"
+            title="Refresh Clips"
+            onPress={() => void refreshClips()}
+          />
+          <Button
+            testID="btn-ingest-newest"
+            variant="secondary"
+            size="sm"
+            title="Ingest Newest"
+            onPress={() => void handleIngestNewest()}
+          />
         </View>
 
         <Text testID="harness-status" class="text-xs text-muted-foreground">
-          {`Ready: ${ready()} | Clips: ${clipItems().length} | Selected: ${selectedIndex()}:${selectedClip()?.item_type ?? "none"} | Pinboards: ${pinboards().length} | BoardOrder: ${pinboards().map((b) => b.name).join(",")} | ActiveBoard: ${activePinboardId()} | Stack: ${isPasteStackEnabled()}:${pasteStackCount()} | Preview: ${isPreviewOpen()}:${previewClip()?.item_type ?? "none"} | Settings: ${isSettingsOpen()} | DrawerWin: ${isDrawerOpen()} | Display: ${displayBoundsText()}`}
+          {`Ready: ${ready()} | Clips: ${clipItems().length} | Selected: ${selectedIndex()}:${selectedClip()?.item_type ?? "none"} | Pinboards: ${pinboards().length} | BoardOrder: ${pinboards().map((b) => b.name).join(",")} | ActiveBoard: ${activePinboardId()} | Editing: ${editingClipId() ?? "none"} | ScrollSeq: ${scrollToLatestSeq()} | Stack: ${isPasteStackEnabled()}:${pasteStackCount()} | Preview: ${isPreviewOpen()}:${previewClip()?.item_type ?? "none"} | Settings: ${isSettingsOpen()} | DrawerWin: ${isDrawerOpen()} | Display: ${displayBoundsText()}`}
         </Text>
       </View>
 
@@ -206,17 +276,10 @@ function DrawerHarness() {
           }}
         />
         <PasteStackBar />
-        <CardStrip
-          suppressEscape={hasOpenModal()}
-          editingClipId={editingClipId()}
-          onStartRenameClip={(clipId) => editingClipId.set(clipId)}
-          onEndRenameClip={() => editingClipId.set(null)}
-        />
+        <CardStrip suppressEscape={hasOpenModal()} />
       </View>
 
-      <QuickPreview
-        onStartRenameClip={(clipId) => editingClipId.set(clipId)}
-      />
+      <QuickPreview />
 
       <PinboardDialog
         open={pinboardDialogOpen()}
