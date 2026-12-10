@@ -395,7 +395,7 @@ describe("src/components drawer & paste UX", () => {
     await app.scroll("id:drawer-card-list", 1400);
 
     // Re-open drawer -> must reset selection to 0 and scroll clip-card-0 back into view
-    await app.press("id:btn-open-drawer-win");
+    await app.press("id:btn-open-drawer-state");
     await app.waitUntil(() =>
       app.texts().some(
         (line) =>
@@ -414,7 +414,7 @@ describe("src/components drawer & paste UX", () => {
       app.texts().some((line) => line.includes("DrawerWin: false")),
     );
     await app.press("id:btn-ingest-newest");
-    await app.press("id:btn-open-drawer-win");
+    await app.press("id:btn-open-drawer-state");
     await app.waitUntil(() =>
       app.texts().some(
         (line) =>
@@ -442,7 +442,7 @@ describe("src/components drawer & paste UX", () => {
       app.texts().some((line) => line.includes("Selected: 2:")),
     );
     await app.press("id:btn-close-drawer-win");
-    await app.press("id:btn-open-drawer-win");
+    await app.press("id:btn-open-drawer-state");
     await app.waitUntil(() =>
       app.texts().some(
         (line) =>
@@ -530,5 +530,130 @@ describe("src/components drawer & paste UX", () => {
             line.includes("ActiveBoard: all"),
         ),
     );
+  });
+
+  test("aligns footer Ctrl+N badge, provides quick Remove from Pinboard, and supports dragging clips to add or move between pinboards", async () => {
+    const app = await open("./drawer.harness.tsx", {
+      platform: "windows",
+      width: 1200,
+      height: 760,
+      locale: "en-US",
+    });
+
+    await app.press("id:btn-seed");
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.startsWith("Ready: true | Clips: 6")),
+    );
+
+    // 1. Footer Ctrl+1 badge must be vertically aligned with footer icon buttons
+    const pinBox = app.layout("id:clip-card-0-pin-btn");
+    const deleteBox = app.layout("id:clip-card-0-delete-btn");
+    const shortcutBox = app.layout("id:clip-card-0-shortcut");
+    expect(pinBox).not.toBeNull();
+    expect(deleteBox).not.toBeNull();
+    expect(shortcutBox).not.toBeNull();
+    const pinCenterY = pinBox!.y + pinBox!.height / 2;
+    const shortcutCenterY = shortcutBox!.y + shortcutBox!.height / 2;
+    expect(Math.abs(shortcutCenterY - pinCenterY)).toBeLessThanOrEqual(1.5);
+    expect(app.shows("id:clip-card-0-delete-btn")).toBe(true);
+    expect(app.shows("id:clip-card-0-remove-pinboard-btn")).toBe(false);
+
+    // 2. Create two pinboards: Work and Refs
+    for (const [idx, name] of [
+      [0, "Work"],
+      [2, "Refs"],
+    ] as const) {
+      await app.press("id:drawer-pinboard-tabs-add");
+      await app.waitFor("id:pinboard-dialog");
+      await app.press(`id:pinboard-color-${idx}`);
+      await app.type("id:pinboard-name-input", name);
+      await app.press("id:pinboard-save-btn");
+      await app.waitFor("id:pinboard-dialog", { state: "gone" });
+    }
+    await app.waitUntil(() =>
+      app.texts().some((line) => line.includes("BoardOrder: Work,Refs")),
+    );
+
+    // 3. Drag clip-card-0 from Clipboard History onto the Work pinboard tab -> ADDS to Work
+    const card0Box = app.layout("id:clip-card-0");
+    const workTabBox = app.layout("text:Work");
+    expect(card0Box).not.toBeNull();
+    expect(workTabBox).not.toBeNull();
+    const dxToWork =
+      workTabBox!.x + workTabBox!.width / 2 - (card0Box!.x + card0Box!.width / 2);
+    const dyToWork =
+      workTabBox!.y + workTabBox!.height / 2 - (card0Box!.y + card0Box!.height / 2);
+
+    await app.drag("id:clip-card-0", { x: dxToWork, y: dyToWork });
+    // Switch to Work -> should now contain the dragged clip (1 clip)
+    await app.press("text:Work");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 1 |") && !line.includes("ActiveBoard: all"),
+      ),
+    );
+    expect(app.texts()).toContain("Clipboard architecture in Rust and NSH");
+
+    // 4. Inside Work pinboard, footer swaps Delete button -> Remove from Pinboard button
+    expect(app.shows("id:clip-card-0-remove-pinboard-btn")).toBe(true);
+    expect(app.shows("id:clip-card-0-delete-btn")).toBe(false);
+
+    // Right-click menu inside Work pinboard shows top-level "Remove from Pinboard" AND keeps "Delete"
+    await app.rightClick("id:clip-card-0");
+    await app.waitFor("text:Remove from Pinboard");
+    expect(app.shows("text:Delete")).toBe(true);
+    await app.keyboard.press("escape");
+
+    // 5. Drag clip-card-0 from Work pinboard onto Refs pinboard tab -> MOVES from Work to Refs
+    const workCard0Box = app.layout("id:clip-card-0");
+    const refsTabBox = app.layout("text:Refs");
+    expect(workCard0Box).not.toBeNull();
+    expect(refsTabBox).not.toBeNull();
+    const dxToRefs =
+      refsTabBox!.x +
+      refsTabBox!.width / 2 -
+      (workCard0Box!.x + workCard0Box!.width / 2);
+    const dyToRefs =
+      refsTabBox!.y +
+      refsTabBox!.height / 2 -
+      (workCard0Box!.y + workCard0Box!.height / 2);
+
+    await app.drag("id:clip-card-0", { x: dxToRefs, y: dyToRefs });
+    // Work should now be empty (moved out)
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 0 |") && !line.includes("ActiveBoard: all"),
+      ),
+    );
+
+    // Switch to Refs -> moved clip is present
+    await app.press("text:Refs");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 1 |") && !line.includes("ActiveBoard: all"),
+      ),
+    );
+    expect(app.texts()).toContain("Clipboard architecture in Rust and NSH");
+
+    // 6. Click footer Remove from Pinboard button -> removes from Refs while keeping clip in Clipboard History
+    await app.press("id:clip-card-0-remove-pinboard-btn");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 0 |") && !line.includes("ActiveBoard: all"),
+      ),
+    );
+
+    await app.press("text:Clipboard History");
+    await app.waitUntil(() =>
+      app.texts().some(
+        (line) =>
+          line.includes("Clips: 6 |") && line.includes("ActiveBoard: all"),
+      ),
+    );
+    expect(app.texts()).toContain("Clipboard architecture in Rust and NSH");
   });
 });

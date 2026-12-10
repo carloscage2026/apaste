@@ -1,4 +1,5 @@
-import { computed, Image, signal, Text, View } from "nsh";
+import { computed, effect, Image, signal, Text, View } from "nsh";
+import type { ViewRef } from "nsh";
 import {
   Button as BaseButton,
   ContextMenu,
@@ -39,6 +40,14 @@ export interface TabItem {
   deletable?: boolean;
 }
 
+/** Page-space rectangle for external drag-and-drop target hit-testing. */
+export interface TabDropTargetRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /** Props for {@link Tabs}. */
 export interface TabsProps {
   /** Ordered list of tabs to render. */
@@ -65,6 +74,14 @@ export interface TabsProps {
   moveLeftLabel?: string;
   /** Localized label for moving a tab right in the context menu. */
   moveRightLabel?: string;
+  /** Tab identifier currently highlighted as an external drag-and-drop target. */
+  dropTargetId?: string | null;
+  /** When `true`, measures all tab frames in page coordinates for external drop hit-testing. */
+  measureDropTargets?: boolean;
+  /** Callback invoked with freshly measured page-space tab rects when `measureDropTargets` activates. */
+  onDropTargetsMeasured?: (
+    rects: ReadonlyMap<string, TabDropTargetRect>,
+  ) => void;
   /** Accessible name for the tab list (`"Pinboards"` by default). */
   accessibilityLabel?: string;
   /** Identifier for UI tests (`id:<testID>`). */
@@ -80,6 +97,7 @@ export interface TabsProps {
  */
 export function Tabs(props: TabsProps) {
   const layouts = new Map<string, TabLayoutRect>();
+  const tabRefs = new Map<string, ViewRef>();
   const draggingId = signal<string | null>(null);
   const dragOffsetX = signal<number>(0);
   const dragOriginIndex = signal<number>(-1);
@@ -88,6 +106,55 @@ export function Tabs(props: TabsProps) {
   let dragStartPageX = 0;
   let dragSnapshotIds: string[] = [];
   let dragSnapshotLayouts = new Map<string, TabLayoutRect>();
+
+  effect(() => {
+    const active = Boolean(props.measureDropTargets);
+    const ids = props.items.map((item) => item.id);
+    if (!active || !props.onDropTargetsMeasured) {
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      ids.map(async (id): Promise<readonly [string, TabDropTargetRect] | null> => {
+        const node = tabRefs.get(id);
+        if (!node) {
+          return null;
+        }
+        try {
+          const measured = await node.measure();
+          if (!measured) {
+            return null;
+          }
+          return [
+            id,
+            {
+              x: measured.pagePosition.x,
+              y: measured.pagePosition.y,
+              width: measured.bounds.size.width,
+              height: measured.bounds.size.height,
+            },
+          ] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled || !props.measureDropTargets) {
+        return;
+      }
+      const next = new Map<string, TabDropTargetRect>();
+      for (const entry of entries) {
+        if (entry) {
+          next.set(entry[0], entry[1]);
+        }
+      }
+      props.onDropTargetsMeasured?.(next);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  });
 
   const draggableIds = computed<string[]>(() =>
     props.items.filter((item) => Boolean(item.draggable)).map((item) => item.id),
@@ -180,6 +247,14 @@ export function Tabs(props: TabsProps) {
 
             const tabContent = (
               <View
+                ref={(node) => {
+                  const id = item().id;
+                  if (node) {
+                    tabRefs.set(id, node);
+                  } else {
+                    tabRefs.delete(id);
+                  }
+                }}
                 testID={
                   props.testID ? `${props.testID}-item-${item().id}` : undefined
                 }
@@ -260,6 +335,8 @@ export function Tabs(props: TabsProps) {
                 class="relative flex-row items-center rounded-(--radius-inset)"
                 classList={{
                   "opacity-90 shadow-md": isDragging(),
+                  "bg-primary/15 ring-2 ring-primary":
+                    !isDragging() && props.dropTargetId === item().id,
                 }}
                 style={{
                   cursor: isDragging()

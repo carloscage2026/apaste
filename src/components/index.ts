@@ -4,6 +4,8 @@ export type { CardStripProps } from "./CardStrip";
 export { ClipCard } from "./ClipCard";
 export type { ClipCardProps } from "./ClipCard";
 
+export { ClipDragOverlay } from "./ClipDragOverlay";
+
 export { DeletePinboardDialog } from "./DeletePinboardDialog";
 export type { DeletePinboardDialogProps } from "./DeletePinboardDialog";
 

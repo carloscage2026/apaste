@@ -1,4 +1,5 @@
 import { describe, expect, open, test } from "nsh/test";
+import { findPinboardDropTarget } from "./drag";
 
 describe("src/store reactive state management", () => {
   test("verifies read-only accessors, initEngine, FTS5 search, type filters, pinboards, Paste Stack, and settings", async () => {
@@ -630,5 +631,24 @@ describe("src/store reactive state management", () => {
           line.includes("SyncErr: S3 network timeout"),
       ),
     );
+  });
+
+  test("findPinboardDropTarget hit-tests pinboard tabs with slop and ignores history/source tab", () => {
+    const rects = new Map([
+      ["all", { x: 10, y: 10, width: 120, height: 28 }],
+      ["board-a", { x: 140, y: 10, width: 80, height: 28 }],
+      ["board-b", { x: 230, y: 10, width: 80, height: 28 }],
+    ]);
+
+    // Never matches "all" (Clipboard History)
+    expect(findPinboardDropTarget(rects, 50, 20, "all")).toBeNull();
+    // Matches board-a inside bounds and within 6pt slop
+    expect(findPinboardDropTarget(rects, 160, 20, "all")).toBe("board-a");
+    expect(findPinboardDropTarget(rects, 136, 42, "all")).toBe("board-a");
+    // Ignores source pinboard when dragging from board-a, matches board-b
+    expect(findPinboardDropTarget(rects, 160, 20, "board-a")).toBeNull();
+    expect(findPinboardDropTarget(rects, 260, 20, "board-a")).toBe("board-b");
+    // Outside all targets
+    expect(findPinboardDropTarget(rects, 260, 120, "all")).toBeNull();
   });
 });

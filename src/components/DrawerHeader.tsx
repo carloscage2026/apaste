@@ -5,6 +5,8 @@ import type { ClipTypeFilter, Pinboard } from "../store";
 import {
   activePinboardId,
   commitRenameClip,
+  hoveredPinboardId,
+  isDraggingClip,
   isEditingClip,
   isPasteStackEnabled,
   isPreviewOpen,
@@ -16,6 +18,7 @@ import {
   searchQuery,
   selectedType,
   setActivePinboard,
+  setPinboardDropTargets,
   setSearchQuery,
   setSelectedType,
   togglePasteStack,
@@ -130,6 +133,9 @@ export function DrawerHeader(props: DrawerHeaderProps) {
             deleteLabel={t("drawer.deletePinboard")}
             moveLeftLabel={t("drawer.movePinboardLeft")}
             moveRightLabel={t("drawer.movePinboardRight")}
+            dropTargetId={hoveredPinboardId()}
+            measureDropTargets={isDraggingClip()}
+            onDropTargetsMeasured={(rects) => setPinboardDropTargets(rects)}
             accessibilityLabel={t("settings.tabs.pinboards")}
           />
         </Scroll>
@@ -158,6 +164,7 @@ export function DrawerHeader(props: DrawerHeaderProps) {
                   testID="drawer-stack-count"
                   label={String(pasteStackCount())}
                   variant={isPasteStackEnabled() ? "default" : "primary"}
+                  class="self-center"
                 />
               </If>
             </View>

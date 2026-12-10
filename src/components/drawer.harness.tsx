@@ -33,6 +33,7 @@ import { Button } from "../ui";
 import { DrawerWindow } from "../windows/DrawerWindow";
 import {
   CardStrip,
+  ClipDragOverlay,
   DeletePinboardDialog,
   DrawerHeader,
   PasteStackBar,
@@ -172,8 +173,8 @@ function DrawerHarness() {
   };
 
   return (
-    <View class="flex-1 gap-3 bg-background p-4">
-      <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-surface-elevated p-3">
+    <View class="relative flex-1 gap-3 bg-background p-4">
+      <View class="gap-2 rounded-(--radius) border border-border bg-surface-elevated p-3">
         <View class="flex-row flex-wrap items-center gap-2">
           <Button
             testID="btn-seed"
@@ -213,6 +214,15 @@ function DrawerHarness() {
             title="Open Drawer Window"
             onPress={() => {
               mountDrawerWindow.set(true);
+              openDrawer("harness-target");
+            }}
+          />
+          <Button
+            testID="btn-open-drawer-state"
+            variant="secondary"
+            size="sm"
+            title="Open Drawer State"
+            onPress={() => {
               openDrawer("harness-target");
             }}
           />
@@ -298,6 +308,8 @@ function DrawerHarness() {
       <If when={mountDrawerWindow()}>
         <DrawerWindow />
       </If>
+
+      <ClipDragOverlay />
     </View>
   );
 }

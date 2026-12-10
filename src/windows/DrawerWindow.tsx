@@ -10,6 +10,7 @@ import { t } from "nsh/i18n";
 import { APasteEngine } from "apaste-native";
 import {
   CardStrip,
+  ClipDragOverlay,
   DeletePinboardDialog,
   DrawerHeader,
   PasteStackBar,
@@ -19,6 +20,7 @@ import {
 import type { Pinboard } from "../store";
 import {
   activeDisplayId,
+  cancelClipDrag,
   closeDrawer,
   errorMessage,
   isDrawerOpen,
@@ -92,6 +94,7 @@ export function DrawerWindow() {
     const win = windowRef();
     if (!isDrawerOpen()) {
       hadFocus = false;
+      cancelClipDrag();
       pinboardDialogOpen.set(false);
       editingPinboard.set(null);
       deletingPinboard.set(null);
@@ -310,6 +313,8 @@ export function DrawerWindow() {
           board={deletingPinboard()}
           onClose={() => deletingPinboard.set(null)}
         />
+
+        <ClipDragOverlay />
       </View>
     </Window>
   );

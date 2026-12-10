@@ -206,6 +206,9 @@
     "stackEmpty": "粘贴栈为空",
     "historyCleared": "已清除 %{count} 条记录",
     "renamed": "已保存名称",
-    "nameCleared": "已清除名称"
+    "nameCleared": "已清除名称",
+    "addedToPinboard": "已添加到「%{name}」",
+    "movedToPinboard": "已移动到「%{name}」",
+    "removedFromPinboard": "已从看板移除"
   }
 }

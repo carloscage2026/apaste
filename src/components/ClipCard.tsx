@@ -4,11 +4,15 @@ import { ContextMenu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
 import { t } from "nsh/i18n";
 import type { ClipItem } from "../store";
 import {
+  activePinboardId,
   assignToPinboard,
+  cancelClipDrag,
   cancelRenameClip,
   commitRenameClip,
   copyClip,
   deleteClip,
+  draggingClip,
+  endClipDrag,
   getMediaDataUrl,
   isSavingRename,
   loadMediaDataUrl,
@@ -20,8 +24,10 @@ import {
   renameDraft,
   selectIndex,
   setRenameDraft,
+  startClipDrag,
   startRenameClip,
   togglePinClip,
+  updateClipDrag,
 } from "../store";
 import { Badge, Button, Input } from "../ui";
 import {
@@ -48,6 +54,11 @@ const CLOSE_ICON_SVG =
 
 const TRASH_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h18'/%3E%3Cpath d='M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6'/%3E%3Cpath d='M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'/%3E%3C/svg%3E";
+
+const REMOVE_PINBOARD_ICON_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z'/%3E%3Cline x1='15' x2='9' y1='10' y2='10'/%3E%3C/svg%3E";
+
+const DRAG_TO_PINBOARD_THRESHOLD_Y = -8;
 
 const LINK_ICON_SVG =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71'/%3E%3Cpath d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'/%3E%3C/svg%3E";
@@ -256,10 +267,40 @@ export function ClipCard(props: ClipCardProps) {
           handlePaste();
         }
       }}
+      onMoveShouldSetResponderCapture={(_e, g) =>
+        !props.isEditingTitle &&
+        pinboards().length > 0 &&
+        g.dy < DRAG_TO_PINBOARD_THRESHOLD_Y &&
+        Math.abs(g.dy) >= Math.abs(g.dx) * 0.5
+      }
+      onResponderTerminationRequest={() => false}
+      onResponderGrant={(e) => {
+        if (props.isEditingTitle || pinboards().length === 0) {
+          return false;
+        }
+        startClipDrag(props.clip, activePinboardId(), e.pageX, e.pageY);
+        return true;
+      }}
+      onResponderMove={(e) => {
+        if (draggingClip()?.id === props.clip.id) {
+          updateClipDrag(e.pageX, e.pageY);
+        }
+      }}
+      onResponderRelease={() => {
+        if (draggingClip()?.id === props.clip.id) {
+          void endClipDrag();
+        }
+      }}
+      onResponderTerminate={() => {
+        if (draggingClip()?.id === props.clip.id) {
+          cancelClipDrag();
+        }
+      }}
       class="h-[212px] w-[240px] shrink-0 overflow-hidden rounded-(--radius-panel) border-2 bg-card transition duration-150 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
       classList={{
         "border-primary outline-2 outline-primary/30 shadow-md": props.selected,
         "border-border shadow-xs hover:border-ring/60": !props.selected,
+        "opacity-50": draggingClip()?.id === props.clip.id,
       }}
     >
       <View
@@ -585,25 +626,49 @@ export function ClipCard(props: ClipCardProps) {
             <Image src={EYE_ICON_SVG} class="size-3.5 tint-muted-foreground" />
           </Button>
 
-          <Button
-            testID={props.testID ? `${props.testID}-delete-btn` : undefined}
-            variant="ghost"
-            size="icon"
-            accessibilityLabel={t("card.delete")}
-            onPress={() => handleDelete()}
-            class="size-6 rounded-(--radius-inset) p-0 hover:bg-danger/15"
+          <If
+            when={activePinboardId() !== "all"}
+            else={
+              <Button
+                testID={props.testID ? `${props.testID}-delete-btn` : undefined}
+                variant="ghost"
+                size="icon"
+                accessibilityLabel={t("card.delete")}
+                onPress={() => handleDelete()}
+                class="size-6 rounded-(--radius-inset) p-0 hover:bg-danger/15"
+              >
+                <Image
+                  src={TRASH_ICON_SVG}
+                  class="size-3.5 tint-muted-foreground"
+                />
+              </Button>
+            }
           >
-            <Image
-              src={TRASH_ICON_SVG}
-              class="size-3.5 tint-muted-foreground"
-            />
-          </Button>
+            <Button
+              testID={
+                props.testID ? `${props.testID}-remove-pinboard-btn` : undefined
+              }
+              variant="ghost"
+              size="icon"
+              accessibilityLabel={t("card.removeFromPinboard")}
+              onPress={() =>
+                void removeFromPinboard(props.clip.id, activePinboardId())
+              }
+              class="size-6 rounded-(--radius-inset) p-0 hover:bg-danger/15"
+            >
+              <Image
+                src={REMOVE_PINBOARD_ICON_SVG}
+                class="size-3.5 tint-muted-foreground"
+              />
+            </Button>
+          </If>
 
           <If when={props.index < 9}>
             <Badge
               testID={props.testID ? `${props.testID}-shortcut` : undefined}
               variant="keycap"
               label={quickShortcutLabel(props.index)}
+              class="h-6 self-center py-0"
             />
           </If>
         </View>
@@ -704,6 +769,19 @@ export function ClipCard(props: ClipCardProps) {
           {t("card.addToStack")}
         </Text>
       </MenuItem>
+
+      <If when={activePinboardId() !== "all"}>
+        <MenuItem
+          class={MENU_ITEM_CLASS}
+          onSelect={() =>
+            void removeFromPinboard(props.clip.id, activePinboardId())
+          }
+        >
+          <Text class="text-xs font-medium text-popover-foreground">
+            {t("card.removeFromPinboard")}
+          </Text>
+        </MenuItem>
+      </If>
 
       <If when={pinboards().length > 0}>
         <Submenu

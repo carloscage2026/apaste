@@ -206,6 +206,9 @@
     "stackEmpty": "Paste Stack is empty",
     "historyCleared": "Cleared %{count} clips",
     "renamed": "Clip name saved",
-    "nameCleared": "Clip name cleared"
+    "nameCleared": "Clip name cleared",
+    "addedToPinboard": "Added to %{name}",
+    "movedToPinboard": "Moved to %{name}",
+    "removedFromPinboard": "Removed from Pinboard"
   }
 }

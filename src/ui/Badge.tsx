@@ -15,18 +15,25 @@ export interface BadgeProps {
   class?: string;
 }
 
-const BADGE_BASE_CLASS = "items-center justify-center self-start select-none";
+const BADGE_BASE_CLASS = "items-center justify-center select-none";
 
 /**
  * Compact pill or keycap badge rendered purely with semantic theme tokens.
  */
 export function Badge(props: BadgeProps) {
   const variant = () => props.variant ?? "default";
+  const containerClass = () => {
+    const hasExplicitSelf = Boolean(props.class && /\bself-/.test(props.class));
+    const base = hasExplicitSelf
+      ? BADGE_BASE_CLASS
+      : `${BADGE_BASE_CLASS} self-start`;
+    return props.class ? `${base} ${props.class}` : base;
+  };
 
   return (
     <View
       testID={props.testID}
-      class={props.class ? `${BADGE_BASE_CLASS} ${props.class}` : BADGE_BASE_CLASS}
+      class={containerClass()}
       classList={{
         "rounded-full border border-border bg-secondary px-2 py-0.5":
           variant() === "default",
@@ -41,7 +48,8 @@ export function Badge(props: BadgeProps) {
         class="text-xs font-medium"
         classList={{
           "text-secondary-foreground": variant() === "default",
-          "font-mono text-muted-foreground": variant() === "keycap",
+          "font-mono leading-none text-muted-foreground":
+            variant() === "keycap",
           "text-primary-foreground": variant() === "primary",
           "text-muted-foreground": variant() === "muted",
           "text-destructive-foreground": variant() === "danger",

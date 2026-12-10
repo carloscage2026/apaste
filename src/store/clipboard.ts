@@ -1078,7 +1078,13 @@ export async function deletePinboard(id: string): Promise<void> {
 export async function assignToPinboard(clipId: string, pinboardId: string): Promise<void> {
   try {
     await APasteEngine.assignPinboard(clipId, pinboardId);
-    _errorMessage.set(null);
+    const board = _pinboards().find((b) => b.id === pinboardId);
+    batch(() => {
+      _errorMessage.set(null);
+      if (board) {
+        _statusMessage.set(t("status.addedToPinboard", { name: board.name }));
+      }
+    });
     await Promise.all([refreshClips(), refreshPinboards()]);
   } catch (err) {
     reportStoreError(`assignToPinboard: ${toErrorMessage(err)}`);
@@ -1089,10 +1095,40 @@ export async function assignToPinboard(clipId: string, pinboardId: string): Prom
 export async function removeFromPinboard(clipId: string, pinboardId: string): Promise<void> {
   try {
     await APasteEngine.removeFromPinboard(clipId, pinboardId);
-    _errorMessage.set(null);
+    batch(() => {
+      _errorMessage.set(null);
+      _statusMessage.set(t("status.removedFromPinboard"));
+    });
     await Promise.all([refreshClips(), refreshPinboards()]);
   } catch (err) {
     reportStoreError(`removeFromPinboard: ${toErrorMessage(err)}`);
+  }
+}
+
+/** Moves a clip from one pinboard to another and refreshes clips and pinboard counts. */
+export async function moveClipToPinboard(
+  clipId: string,
+  fromPinboardId: string,
+  toPinboardId: string,
+): Promise<void> {
+  if (!toPinboardId || toPinboardId === "all" || fromPinboardId === toPinboardId) {
+    return;
+  }
+  try {
+    await APasteEngine.assignPinboard(clipId, toPinboardId);
+    if (fromPinboardId && fromPinboardId !== "all") {
+      await APasteEngine.removeFromPinboard(clipId, fromPinboardId);
+    }
+    const board = _pinboards().find((b) => b.id === toPinboardId);
+    batch(() => {
+      _errorMessage.set(null);
+      if (board) {
+        _statusMessage.set(t("status.movedToPinboard", { name: board.name }));
+      }
+    });
+    await Promise.all([refreshClips(), refreshPinboards()]);
+  } catch (err) {
+    reportStoreError(`moveClipToPinboard: ${toErrorMessage(err)}`);
   }
 }
 

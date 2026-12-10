@@ -63,6 +63,7 @@ export {
   isSavingRename,
   isSettingsOpen,
   loadMediaDataUrl,
+  moveClipToPinboard,
   openDrawer,
   openPreview,
   openSettings,
@@ -142,6 +143,21 @@ export {
   stopNativeHotkeys,
   unregisterNativeHotkey,
 } from "./nativeHotkeys";
+
+export type { PinboardDropTargetRect } from "./drag";
+export {
+  cancelClipDrag,
+  dragPosition,
+  dragSourcePinboardId,
+  draggingClip,
+  endClipDrag,
+  findPinboardDropTarget,
+  hoveredPinboardId,
+  isDraggingClip,
+  setPinboardDropTargets,
+  startClipDrag,
+  updateClipDrag,
+} from "./drag";
 
 export {
   clearS3TestResult,
