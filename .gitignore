@@ -1,5 +1,6 @@
 .nsh/
 target/
+dist/
 node_modules/
 keys/*.secret
 .DS_Store

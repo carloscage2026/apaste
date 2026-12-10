@@ -1,0 +1,35 @@
+[package]
+name = "apaste-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "apaste"
+path = "src/main.rs"
+
+[features]
+default = []
+test-support = ["gpui-kit/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+apaste-core.workspace = true
+apaste-platform.workspace = true
+chrono.workspace = true
+gpui-kit.workspace = true
+rust-i18n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sys-locale.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile.workspace = true

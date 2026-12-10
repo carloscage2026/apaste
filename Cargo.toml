@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/apaste-core",
+    "crates/apaste-platform",
+    "crates/apaste-app",
+]
+
+[workspace.package]
+version = "0.2.0-alpha.1"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[workspace.dependencies]
+apaste-core = { path = "crates/apaste-core" }
+apaste-platform = { path = "crates/apaste-platform" }
+
+# GPUI Kit with GPUI Fast rendering/layout backend
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+
+# Core data, crypto, HTTP, and utilities
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "5"
+ed25519-dalek = "2"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+quick-xml = "0.37"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-i18n = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sys-locale = "0.3"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+zeroize = "1"
+aes-gcm = "0.10"
+
+# Platform & desktop integrations
+auto-launch = "0.5"
+global-hotkey = "0.6"
+single-instance = "0.3"
+tray-icon = "0.19"
+tempfile = "3"

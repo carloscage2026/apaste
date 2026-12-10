@@ -3,277 +3,50 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build:
-    name: Package (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: windows
-          # Temporarily disabled to focus releases on Windows-first builds:
-          # - os: macos-latest
-          #   target: macos
-          # - os: ubuntu-latest
-          #   target: linux
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            pkg-config \
-            libgtk-4-dev \
-            libssl-dev \
-            libsqlite3-dev \
-            libx11-dev \
-            libxfixes-dev \
-            libxtst-dev
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
 
-      - name: Install Inno Setup 6 (Windows)
-        if: runner.os == 'Windows'
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y
+
+      - name: Build release binary
+        run: cargo build --release -p apaste-app
+
+      - name: Package portable zip & Inno Setup installer
         shell: pwsh
         run: |
-          choco install innosetup -y
-          $innoDir = "${env:ProgramFiles(x86)}\Inno Setup 6"
-          if (Test-Path $innoDir) {
-            $innoDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ext/apaste-native
-
-      - name: Install nsh (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Install nsh (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          irm https://nsh.dev/install.ps1 | iex
-          "$env:USERPROFILE\.nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: NSH check
-        run: nsh check
-
-      - name: Package application
-        run: nsh package --target ${{ matrix.target }}
-
-      - name: Ensure Windows Inno Setup installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $setupExe = Get-ChildItem -Path ".nsh/out" -Filter "*setup*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $setupExe -and (Test-Path ".nsh/out/aPaste.iss")) {
-            iscc.exe /O".nsh/out" ".nsh/out/aPaste.iss"
-          }
-
-      - name: Stage packaged artifacts
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          mkdir -p staging
-          shopt -s nullglob
-
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then
-            VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' nsh.json | head -n 1)"
-          fi
-
-          if [ "$TARGET" = "windows" ]; then
-            # 1. Stage versioned portable/update zip only (skip unversioned duplicate aPaste.zip)
-            WIN_ZIPS=(.nsh/out/aPaste-*-windows-*.zip)
-            if [ ${#WIN_ZIPS[@]} -eq 0 ]; then
-              echo "::error::No versioned Windows .zip archive found in .nsh/out"
-              ls -la .nsh/out || true
-              exit 1
-            fi
-            cp -f "${WIN_ZIPS[@]}" staging/
-
-            # 2. Stage Inno Setup installer with versioned filename (never stage bare aPaste/aPaste.exe)
-            SETUP_EXE="$(find .nsh/out -maxdepth 2 -type f -iname '*setup*.exe' ! -path '.nsh/out/aPaste/*' | head -n 1 || true)"
-            if [ -z "$SETUP_EXE" ]; then
-              echo "::error::No Windows Inno Setup installer (*setup*.exe) found in .nsh/out"
-              ls -la .nsh/out || true
-              exit 1
-            fi
-            cp -f "$SETUP_EXE" "staging/aPaste-${VERSION}-windows-x86_64-setup.exe"
-
-            # Guardrail: refuse to publish bare aPaste.exe without its sibling nsh/ runtime directory
-            if [ -f "staging/aPaste.exe" ]; then
-              echo "::error::Refusing to publish standalone aPaste.exe without nsh/ runtime directory"
-              exit 1
-            fi
-          else
-            # Stage top-level versioned archives and native installers for macOS / Linux
-            for search_dir in .nsh/out dist; do
-              if [ -d "$search_dir" ]; then
-                while IFS= read -r -d '' file; do
-                  base="$(basename "$file")"
-                  # Skip unversioned duplicate archives when versioned update archives exist
-                  if [ "$base" = "aPaste.zip" ] || [ "$base" = "aPaste.tar.gz" ]; then
-                    continue
-                  fi
-                  cp -f "$file" staging/
-                done < <(find "$search_dir" -maxdepth 1 -type f \( \
-                  -name '*.zip' -o \
-                  -name '*.tar.gz' -o \
-                  -name '*.dmg' -o \
-                  -name '*.AppImage' -o \
-                  -name '*.deb' \
-                \) -print0)
-              fi
-            done
-          fi
-
-          ls -la staging
-          if [ -z "$(ls -A staging)" ]; then
-            echo "::error::No packaged artifacts found for target ${TARGET}"
-            exit 1
-          fi
-
-      - name: Upload platform artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: apaste-${{ matrix.target }}
-          path: staging/*
-          if-no-files-found: error
-
-  release:
-    name: Create GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install nsh
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Prepare release notes
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ -f CHANGELOG.md ] && awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" { found=1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md | grep -q '[^[:space:]]'; then
-            awk -v ver="$VERSION" '
-              $0 ~ "^## \\[" ver "\\]" { found=1; next }
-              found && /^## \[/ { exit }
-              found { print }
-            ' CHANGELOG.md > release-notes.md
-          else
-            printf 'aPaste %s\n' "$GITHUB_REF_NAME" > release-notes.md
-          fi
-          cat release-notes.md
-
-      - name: Generate signed update manifest
-        env:
-          NSH_UPDATE_SECRET_KEY: ${{ secrets.NSH_UPDATE_SECRET_KEY }}
-        run: |
-          if [ -z "$NSH_UPDATE_SECRET_KEY" ]; then
-            echo "::warning::NSH_UPDATE_SECRET_KEY is not configured; skipping latest.json and latest.json.sig generation."
-            exit 0
-          fi
-
-          KEY_FILE="$(mktemp)"
-          trap 'rm -f "$KEY_FILE"' EXIT
-          printf '%s' "$NSH_UPDATE_SECRET_KEY" > "$KEY_FILE"
-          chmod 600 "$KEY_FILE"
-
-          shopt -s nullglob
-          ARCHIVES=(release-assets/*.zip release-assets/*.tar.gz)
-          if [ ${#ARCHIVES[@]} -eq 0 ]; then
-            echo "::error::No .zip or .tar.gz archives found for nsh update-manifest."
-            exit 1
-          fi
-
-          nsh update-manifest "${ARCHIVES[@]}" \
-            --notes release-notes.md \
-            --key "$KEY_FILE" \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" \
-            -o release-assets
-
-          ls -la release-assets
-
-      - name: Determine release channel
-        id: channel
-        run: |
-          if [[ "${{ github.ref_name }}" =~ -(beta|rc|alpha) ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item target/release/apaste.exe dist/portable/aPaste.exe
+          Compress-Archive -Path dist/portable/* -DestinationPath "dist/aPaste-$ver-windows-x86_64.zip" -Force
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" packaging/windows/apaste.iss
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: aPaste ${{ github.ref_name }}
-          body_path: release-notes.md
-          prerelease: ${{ steps.channel.outputs.prerelease == 'true' }}
-          files: release-assets/*
-
-      - name: Publish rolling beta channel manifest
+        shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # nsh.json `updater.channels.beta` points at this fixed tag, because the
-          # default `github` source skips prereleases. Archive URLs inside the manifest
-          # are absolute (--base-url above), so they keep pointing at the versioned release.
-          # Stable tags are published here too, so beta users still receive stable releases.
-          if [ ! -f release-assets/latest.json ] || [ ! -f release-assets/latest.json.sig ]; then
-            echo "::warning::No signed latest.json found; skipping the beta channel manifest."
-            exit 0
-          fi
-
-          CHANNEL_TAG="beta-channel"
-          if ! gh release view "$CHANNEL_TAG" >/dev/null 2>&1; then
-            gh release create "$CHANNEL_TAG" \
-              --title "aPaste beta channel" \
-              --notes "Rolling update manifest for the in-app beta channel. Do not download builds from this release; use the versioned releases instead." \
-              --prerelease \
-              --latest=false
-          fi
-
-          shopt -s nullglob
-          gh release upload "$CHANNEL_TAG" \
-            release-assets/latest.json \
-            release-assets/latest.json.sig \
-            release-assets/notes.*.md \
-            --clobber
+          $tag = "${{ github.ref_name }}"
+          $isPre = $tag -match "-(alpha|beta|rc)"
+          $args = @("release", "create", $tag, "dist/aPaste-*-windows-x86_64.zip", "dist/aPaste-*-windows-x86_64-setup.exe", "--generate-notes")
+          if ($isPre) { $args += "--prerelease" }
+          gh @args
