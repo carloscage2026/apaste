@@ -181,13 +181,14 @@ impl HotkeyController {
         }
 
         #[cfg(target_os = "windows")]
-        if spec.hook_eligible() && platform.register_native_hotkey(id, &spec).is_ok() {
-            return true;
+        {
+            spec.hook_eligible() && platform.register_native_hotkey(id, &spec).is_ok()
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = platform;
-
-        false
+        {
+            let _ = platform;
+            false
+        }
     }
 
     pub fn unregister_all(&mut self, platform: &PlatformService) {
