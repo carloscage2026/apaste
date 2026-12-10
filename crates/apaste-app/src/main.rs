@@ -129,10 +129,84 @@ mod tests {
     use apaste_core::CoreEngine;
     use apaste_core::model::ClipboardSnapshot;
     use apaste_platform::PlatformService;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::{AppContext as _, Modifiers, MouseButton, TestAppContext, point, px};
     use std::rc::Rc;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[gpui_kit::test]
+    fn dragging_a_clip_onto_a_pinboard_tab_assigns_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let tmp = TempDir::new().unwrap();
+        let engine = CoreEngine::open(Some(tmp.path().to_path_buf())).unwrap();
+        let clip = engine
+            .ingest_snapshot(ClipboardSnapshot {
+                plain_text: Some(
+                    "这是一段很长的中文剪贴板标题，用来确认拖拽预览保持单行而不是一字一行地竖着排列"
+                        .to_owned(),
+                ),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let board = engine.create_pinboard("Work", Some("#2563EB")).unwrap();
+
+        let platform = Arc::new(PlatformService::new());
+        let store = cx.new(|_| AppStore::new(Arc::clone(&engine), platform));
+        let (_view, cx) = cx.add_window_view(move |window, cx| {
+            let callbacks = DrawerCallbacks {
+                on_open_settings: Rc::new(|_, _, _| {}),
+                on_close_drawer: Rc::new(|_, _, _| {}),
+            };
+            DrawerView::new(store, callbacks, window, cx)
+        });
+        cx.run_until_parked();
+
+        let card_selector: &'static str =
+            Box::leak(format!("clip-card-{}", clip.id).into_boxed_str());
+        let tab_selector: &'static str =
+            Box::leak(format!("tab-board-{}", board.id).into_boxed_str());
+        let card = cx
+            .debug_bounds(card_selector)
+            .expect("clip card is rendered");
+        let tab = cx
+            .debug_bounds(tab_selector)
+            .expect("pinboard tab is rendered");
+
+        let grab = card.center();
+        cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            grab + point(px(10.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        let target = tab.center();
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+
+        // The preview follows the cursor on a single line instead of sitting at the grab offset.
+        let badge = cx
+            .debug_bounds("drag-badge")
+            .expect("drag preview is rendered");
+        let dx = f32::from(badge.origin.x) - f32::from(target.x);
+        let dy = f32::from(badge.origin.y) - f32::from(target.y);
+        assert!(
+            (dx - 12.).abs() < 1. && (dy - 12.).abs() < 1.,
+            "badge at {badge:?}"
+        );
+        // A long title is truncated at the max width rather than collapsing or overflowing.
+        assert!(
+            (f32::from(badge.size.width) - 224.).abs() < 1.,
+            "badge at {badge:?}"
+        );
+        assert!(f32::from(badge.size.height) < 40., "badge at {badge:?}");
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+
+        let boards = engine.list_pinboards().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].item_count, 1);
+    }
 
     #[gpui_kit::test]
     fn renders_drawer_and_settings_headlessly(cx: &mut TestAppContext) {

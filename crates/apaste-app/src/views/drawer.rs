@@ -31,25 +31,41 @@ struct PinboardDragPayload {
     board_id: String,
 }
 
+const DRAG_BADGE_CURSOR_GAP: f32 = 12.0;
+const DRAG_BADGE_MAX_WIDTH: f32 = 224.0;
+
 struct DragBadgeView {
     label: SharedString,
+    /// Where the drag started inside the dragged element.
+    cursor_offset: Point<Pixels>,
 }
 
 impl Render for DragBadgeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = ApasteColors::current(cx);
+        // GPUI draws the drag view at `cursor - cursor_offset`; padding by the offset puts the
+        // badge just right-below the cursor instead of where the grabbed element's corner was.
         div()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.primary)
-            .bg(colors.popover)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.foreground)
-            .shadow_md()
-            .child(self.label.clone())
+            .pl(self.cursor_offset.x.max(px(0.)) + px(DRAG_BADGE_CURSOR_GAP))
+            .pt(self.cursor_offset.y.max(px(0.)) + px(DRAG_BADGE_CURSOR_GAP))
+            .child(
+                div()
+                    .debug_selector(|| "drag-badge".to_owned())
+                    .max_w(px(DRAG_BADGE_MAX_WIDTH))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.primary)
+                    .bg(colors.popover)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .shadow_md()
+                    // Drag views are laid out at min-content width, which would otherwise
+                    // break the label at every word (every character for CJK).
+                    .child(div().truncate().child(self.label.clone())),
+            )
     }
 }
 
@@ -423,6 +439,7 @@ impl DrawerView {
             let board_id_click = board.id.clone();
             let board_id_drop = board.id.clone();
             let board_id_reorder = board.id.clone();
+            let board_id_can_drop = board.id.clone();
             let board_id_ctx = board.id.clone();
             let board_del = board.clone();
             let board_name = board.name.clone();
@@ -435,6 +452,7 @@ impl DrawerView {
 
             let mut tab = div()
                 .id(SharedString::from(format!("tab-board-{}", board.id)))
+                .debug_selector(|| format!("tab-board-{}", board.id))
                 .h(px(26.))
                 .px(px(10.))
                 .rounded(px(6.))
@@ -454,15 +472,22 @@ impl DrawerView {
                     d.text_color(colors.muted_foreground)
                         .hover(|s| s.text_color(colors.foreground))
                 })
+                // Neither highlight nor accept a drop back onto where the drag started.
+                .can_drop(move |dragged, _, _| {
+                    if let Some(clip) = dragged.downcast_ref::<ClipDragPayload>() {
+                        clip.source_pinboard_id != board_id_can_drop
+                    } else {
+                        dragged
+                            .downcast_ref::<PinboardDragPayload>()
+                            .is_some_and(|dragged| dragged.board_id != board_id_can_drop)
+                    }
+                })
                 .drag_over::<ClipDragPayload>(move |s, _, _, _| {
                     s.border_2()
                         .border_color(primary_color)
                         .bg(primary_color.opacity(0.15))
                 })
                 .on_drop::<ClipDragPayload>(move |payload, _window, cx| {
-                    if payload.source_pinboard_id == board_id_drop {
-                        return;
-                    }
                     if payload.source_pinboard_id == "all" {
                         store_drop_clip.update(cx, |s, cx| {
                             s.assign_to_pinboard(
@@ -486,15 +511,15 @@ impl DrawerView {
                     PinboardDragPayload {
                         board_id: board_id.clone(),
                     },
-                    move |_, _, _, cx| {
+                    move |_, cursor_offset, _, cx| {
                         let label = SharedString::from(board_name.clone());
-                        cx.new(|_| DragBadgeView { label })
+                        cx.new(|_| DragBadgeView {
+                            label,
+                            cursor_offset,
+                        })
                     },
                 )
                 .on_drop::<PinboardDragPayload>(move |dragged, _window, cx| {
-                    if dragged.board_id == board_id_reorder {
-                        return;
-                    }
                     store_drop_board.update(cx, |s, cx| {
                         let mut ids: Vec<String> =
                             s.pinboards().iter().map(|b| b.id.clone()).collect();
@@ -902,7 +927,11 @@ impl DrawerView {
             clip_id: clip.id.clone(),
             source_pinboard_id: active_board.to_owned(),
         };
-        let drag_label = SharedString::from(clip.title.clone());
+        let drag_label = SharedString::from(
+            clip.custom_title
+                .clone()
+                .unwrap_or_else(|| clip.title.clone()),
+        );
 
         // Header
         let mut header = div()
@@ -1153,6 +1182,7 @@ impl DrawerView {
 
         div()
             .id(SharedString::from(format!("clip-card-{}", clip.id)))
+            .debug_selector(|| format!("clip-card-{}", clip.id))
             .w(px(CARD_WIDTH))
             .h(px(CARD_HEIGHT))
             .mr(px(CARD_GAP))
@@ -1169,9 +1199,12 @@ impl DrawerView {
                     .shadow_xs()
                     .hover(|s| s.border_color(colors.ring.opacity(0.6)))
             })
-            .on_drag(clip_drag, move |_, _, _, cx| {
+            .on_drag(clip_drag, move |_, cursor_offset, _, cx| {
                 let label = drag_label.clone();
-                cx.new(|_| DragBadgeView { label })
+                cx.new(|_| DragBadgeView {
+                    label,
+                    cursor_offset,
+                })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.store.read(cx).is_editing_clip() {
