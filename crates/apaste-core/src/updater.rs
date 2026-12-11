@@ -35,8 +35,11 @@ pub struct UpdatePlatformAsset {
     pub url: String,
     #[serde(default)]
     pub sha256: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Archive size in bytes, used to bound and sanity-check the download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// Update availability result returned to UI.
@@ -129,14 +132,12 @@ pub fn is_newer_version(current: &str, remote: &str) -> Result<bool> {
     Ok(without_build(parse_version(remote)?) > without_build(parse_version(current)?))
 }
 
-/// Check GitHub Releases for a signed update manifest.
-pub fn check_for_update(
-    current_version: &str,
-    channel: UpdateChannel,
-) -> Result<UpdateCheckResult> {
-    let manifest_url = manifest_url_for_channel(channel);
+/// Fetch `manifest_url` and its detached `.sig`, verify the Ed25519 signature over the exact
+/// bytes downloaded, and parse the manifest.
+///
+/// This is the single path the app and the release tooling use to trust a manifest.
+pub fn fetch_manifest(manifest_url: &str, pub_key_b64: &str) -> Result<UpdateManifest> {
     let sig_url = format!("{manifest_url}.sig");
-    let release_page_url = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases");
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
@@ -145,7 +146,7 @@ pub fn check_for_update(
 
     let mut manifest_bytes = Vec::new();
     agent
-        .get(&manifest_url)
+        .get(manifest_url)
         .set("User-Agent", "aPaste-Updater")
         .call()
         .map_err(|e| CoreError::Updater(format!("failed to fetch manifest: {e}")))?
@@ -161,9 +162,41 @@ pub fn check_for_update(
         .into_string()
         .map_err(|e| CoreError::Updater(format!("failed to read signature: {e}")))?;
 
-    verify_manifest_signature(&manifest_bytes, &sig_text, UPDATE_PUBLIC_KEY_B64)?;
+    verify_manifest_signature(&manifest_bytes, &sig_text, pub_key_b64)?;
+    Ok(serde_json::from_slice(&manifest_bytes)?)
+}
 
-    let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)?;
+/// Succeeds if `raw` is a valid SemVer 2.0 release version (optional leading `v`).
+pub fn validate_version(raw: &str) -> Result<()> {
+    parse_version(raw).map(|_| ())
+}
+
+/// Lowercase hex SHA-256 and byte length of a file, streamed.
+pub fn sha256_hex_of_file(path: &Path) -> Result<(String, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let len = std::io::copy(&mut file, &mut hasher)?;
+    Ok((hex_lower(&hasher.finalize()), len))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Check GitHub Releases for a signed update manifest.
+pub fn check_for_update(
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckResult> {
+    let manifest_url = manifest_url_for_channel(channel);
+    let release_page_url = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases");
+
+    let manifest = fetch_manifest(&manifest_url, UPDATE_PUBLIC_KEY_B64)?;
     if !is_newer_version(current_version, &manifest.version)? {
         return Ok(UpdateCheckResult {
             current_version: current_version.to_owned(),
@@ -327,6 +360,17 @@ mod tests {
             assert!(is_newer_version("0.2.0", bad).is_err(), "remote {bad:?}");
             assert!(is_newer_version(bad, "0.2.0").is_err(), "current {bad:?}");
         }
+    }
+
+    #[test]
+    fn embedded_public_key_matches_keys_update_pub() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../keys/update.pub");
+        let file = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            file.trim(),
+            UPDATE_PUBLIC_KEY_B64,
+            "keys/update.pub and UPDATE_PUBLIC_KEY_B64 must change together"
+        );
     }
 
     #[test]

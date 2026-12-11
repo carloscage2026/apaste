@@ -1,9 +1,13 @@
 name: Release
 
+# Pushing a v* tag builds, signs and publishes a release.
+# "Run workflow" (workflow_dispatch) is a dry run: it builds and signs with the real secret and
+# checks the result, but publishes nothing. Run it before tagging to prove signing works.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -19,6 +23,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME.TrimStart("v")
+            if ($ver -ne $cargo) {
+              throw "Tag $env:GITHUB_REF_NAME does not match the workspace version $cargo in Cargo.toml. The app would report $cargo and keep offering this update."
+            }
+          } else {
+            $ver = $cargo
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: $ver"
+
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@master
         with:
@@ -31,25 +51,113 @@ jobs:
         shell: pwsh
         run: choco install innosetup -y
 
-      - name: Build release binary
-        run: cargo build --release -p apaste-app
+      - name: Build release binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p apaste-app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p apaste-core --bin apaste-manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package portable zip & Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $ver = "${{ steps.ver.outputs.version }}"
           New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
           Copy-Item target/release/apaste.exe dist/portable/aPaste.exe
           Compress-Archive -Path dist/portable/* -DestinationPath "dist/aPaste-$ver-windows-x86_64.zip" -Force
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" packaging/windows/apaste.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Release notes from CHANGELOG
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          ./target/release/apaste-manifest.exe notes --changelog CHANGELOG.md --version $ver --out dist/release-notes.md
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::CHANGELOG.md has no section for $ver; the release notes are a placeholder."
+            "aPaste v$ver. See CHANGELOG.md for details." | Set-Content dist/release-notes.md -Encoding utf8NoBOM
+          }
+
+      - name: Sign update manifest
+        shell: pwsh
+        env:
+          NSH_UPDATE_SECRET_KEY: ${{ secrets.NSH_UPDATE_SECRET_KEY }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          ./target/release/apaste-manifest.exe sign `
+            --version $ver `
+            --zip "dist/aPaste-$ver-windows-x86_64.zip" `
+            --base-url "https://github.com/${{ github.repository }}/releases/download/v$ver" `
+            --notes dist/release-notes.md `
+            --out dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dist/latest.json
+
+      - name: Dry run finished
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          Write-Host "Dry run finished. The release was built, packaged and signed; nothing was published."
 
       - name: Publish GitHub Release
+        if: github.event_name == 'push'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $isPre = $tag -match "-(alpha|beta|rc)"
-          $args = @("release", "create", $tag, "dist/aPaste-*-windows-x86_64.zip", "dist/aPaste-*-windows-x86_64-setup.exe", "--generate-notes")
-          if ($isPre) { $args += "--prerelease" }
-          gh @args
+          $ver = "${{ steps.ver.outputs.version }}"
+          $tag = "v$ver"
+          $ghArgs = @("release", "create", $tag,
+            "dist/aPaste-$ver-windows-x86_64.zip",
+            "dist/aPaste-$ver-windows-x86_64-setup.exe",
+            "dist/latest.json",
+            "dist/latest.json.sig",
+            "--title", $tag,
+            "--notes-file", "dist/release-notes.md",
+            "--verify-tag")
+          if ($ver.Contains("-")) { $ghArgs += "--prerelease" }
+          gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Clients on the beta channel read this fixed URL. Every release overwrites it, stable ones
+      # included, so beta users can move up to a stable version. Its manifest holds absolute URLs
+      # to the versioned release published above.
+      - name: Update the rolling beta-channel manifest
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $channel = "beta-channel"
+          gh release view $channel *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $channel --prerelease --latest=false --title "aPaste beta channel" `
+              --notes "Rolling update manifest for the in-app beta channel. Do not download builds from this release; use the versioned releases instead."
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload $channel dist/latest.json dist/latest.json.sig --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Fetch the manifests the way the app does: from the public URLs, checking the signature
+      # against the key built into the app and that the download is really there.
+      - name: Verify what clients will download
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          $urls = @("https://github.com/$repo/releases/download/beta-channel/latest.json")
+          if (-not $ver.Contains("-")) {
+            $urls += "https://github.com/$repo/releases/latest/download/latest.json"
+          }
+          foreach ($url in $urls) {
+            $ok = $false
+            foreach ($attempt in 1..12) {
+              ./target/release/apaste-manifest.exe verify --url $url --expect-version $ver
+              if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+              Write-Host "Attempt $attempt failed; waiting for GitHub to serve the new assets..."
+              Start-Sleep -Seconds 10
+            }
+            if (-not $ok) { throw "Clients would not get version $ver from $url" }
+          }

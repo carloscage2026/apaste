@@ -13,15 +13,11 @@ aPaste 严格遵循 **SemVer 2.0.0**（`MAJOR.MINOR.PATCH[-PRERELEASE]`）：
 - `PATCH`：向下兼容的问题修复、性能优化与安全补丁。
 - `PRERELEASE`：预发布标识，如 `0.2.0-beta.1`、`0.2.0-rc.1`。
 
-### 版本号强同步（Lockstep）
+应用内更新器按 SemVer 优先级比较版本号：预发布标识中的纯数字段按数值比较（`beta.10` 高于 `beta.9`），构建元数据（`+...`）不参与比较，格式无效的版本号会报错。
 
-每次发版时，**必须同步修改并保持以下文件中的版本号完全一致**（不包含 tag 前缀 `v`）：
+### 版本号唯一来源
 
-1. `nsh.json` 中的 `"version"` 字段
-2. `ext/apaste-native/Cargo.toml` 中的 `package.version` 字段（以及对应更新后的 `Cargo.lock`）
-3. `nsh.json` 中 `dependencies.apaste-native.version` 的版本要求（见下）
-
-> **预发布版本与依赖版本要求**：`nsh check` 会校验 `ext/apaste-native` 的版本是否满足 `nsh.json` 中对它的版本要求。按 SemVer 规则，预发布版本（如 `0.1.2-beta.1`）只匹配**与自己同一个 `主.次.修`、且自带预发布标识**的要求，默认的 `*` 与 `>=0.1.0-0` 都不接受它，`nsh check` 会失败，发版工作流随之失败。因此 `dependencies.apaste-native.version` 要写成 `>=X.Y.Z-0`（`X.Y.Z` 为本次发布的 `主.次.修`）。它同时接受 `X.Y.Z-beta.N`、`X.Y.Z` 及更高版本，所以同一个 `主.次.修` 下的所有 beta 与正式版无需再改；**发布新的 `主.次.修` 时（例如从 `0.1.2` 到 `0.2.0-beta.1`）要同步改成 `>=0.2.0-0`**。
+版本号只写在根目录 `Cargo.toml` 的 `[workspace.package].version`，三个 crate 通过 `version.workspace = true` 继承，`Cargo.lock` 随之更新。应用用编译进去的这个版本号判断有没有更新，所以 **tag 必须与它完全一致**（不含前缀 `v`）。发布工作流在构建前比较两者，不一致就直接失败，否则应用升级后仍会报告旧版本号，反复提示同一个更新。
 
 ---
 
@@ -38,11 +34,13 @@ aPaste 严格遵循 **SemVer 2.0.0**（`MAJOR.MINOR.PATCH[-PRERELEASE]`）：
 - `docs:` 文档更新
 - `test:` 测试增补或修复
 - `ci:` / `build:` CI/CD 与构建脚本变更
-- `chore:` 杂项维护（如 `chore(release): prepare v0.1.0`）
+- `chore:` 杂项维护（如 `chore(release): prepare v0.2.0`）
 
 ### CHANGELOG.md（Keep a Changelog）
 
-所有面向用户的可见变更须持续记录在 [CHANGELOG.md](CHANGELOG.md) 的 `[Unreleased]` 小节中。发版时将 `[Unreleased]` 整理迁移至对应版本号与日期下，并保留空的 `[Unreleased]` 供后续迭代使用。
+所有面向用户的可见变更须持续记录在 [CHANGELOG.md](CHANGELOG.md) 的 `[Unreleased]` 小节中。发版时将 `[Unreleased]` 整理迁移至对应版本号与日期下（`## [X.Y.Z] - YYYY-MM-DD`），并保留空的 `[Unreleased]` 供后续迭代使用。
+
+发布工作流会取 `## [X.Y.Z]` 这一段，同时作为 GitHub Release 说明和签名清单里的更新说明（应用内更新页显示）。**打标签前必须先写好这一段**，否则 Release 说明只是一句占位文字，工作流会给出警告。
 
 ---
 
@@ -50,97 +48,115 @@ aPaste 严格遵循 **SemVer 2.0.0**（`MAJOR.MINOR.PATCH[-PRERELEASE]`）：
 
 | 通道 | Git Tag 格式 | GitHub Release 属性 | 目标受众 |
 | --- | --- | --- | --- |
-| `stable` | `vX.Y.Z`（如 `v0.1.0`） | 正式发布（`prerelease: false`） | 所有生产用户；`releases/latest/download/latest.json` 默认指向此通道 |
+| `stable` | `vX.Y.Z`（如 `v0.2.0`） | 正式发布（`prerelease: false`） | 所有生产用户；`releases/latest/download/latest.json` 默认指向此通道 |
 | `beta` | `vX.Y.Z-beta.N` / `vX.Y.Z-rc.N` | 预发布（`prerelease: true`） | 尝鲜与回归测试用户；不会覆盖稳定版 `latest` 指针 |
 
-**应用内测试版通道的清单托管**：`nsh.json` 的 `updater.github` 只读取最新**正式** Release 的 `latest.json`，会跳过 prerelease，所以 beta 版本不会出现在默认源里。应用内「测试版」通道（`checkForUpdate({ channel: "beta" })`）读取 `nsh.json` 中 `updater.channels.beta` 声明的固定地址：
+应用内「更新通道」设置决定读取哪个清单：
 
-```
-https://github.com/carloscage2026/apaste/releases/download/beta-channel/latest.json
-```
+- **稳定版**：`https://github.com/carloscage2026/apaste/releases/latest/download/latest.json`。GitHub 的 `latest` 只指向最新的**正式** Release，会跳过预发布。
+- **测试版**：固定地址 `https://github.com/carloscage2026/apaste/releases/download/beta-channel/latest.json`。
 
-- `beta-channel` 是一个**滚动 Release**（prerelease，非 latest），只存放最新的 `latest.json` 与 `latest.json.sig`，不存放安装包。清单中的安装包 URL 是指向对应版本化 Release 的绝对地址。
-- 发布工作流在**每次**打标签发布时都会覆盖它，包括正式版。通道之间不会回退，测试版用户只查询这个清单，所以正式版也必须写入，测试版用户才能升级到它。
-- `channels` 打包进客户端的 `nsh.json`，**已安装的旧版本无法通过更新获得**。新增或改名通道后，用户需要手动安装一次新版本。
+`beta-channel` 是一个**滚动 Release**（预发布，非 latest），只存放最新的 `latest.json` 与 `latest.json.sig`，不存放安装包；清单里的安装包 URL 是指向对应版本化 Release 的绝对地址。发布工作流在**每次**打标签发布时都会覆盖它，包括正式版：测试版用户只查询这个清单，正式版也必须写入，他们才能升级到它。
 
----
-
-## 4. 内置自动更新架构（`nsh/updater`）
-
-aPaste 基于 `nsh` 框架内置的 `nsh/updater` 模块实现安全的客户端自动更新。
-
-### 4.1 Ed25519 签名密钥管理
-
-更新清单与升级包均采用 Ed25519 非对称签名保护，防止中间人篡改或未授权覆盖：
-
-1. **生成密钥对**（仅首次初始化或密钥轮换时在可信环境执行）：
-   ```bash
-   nsh keygen keys/update
-   ```
-   该命令将生成公钥文件（如 `keys/update.public`）与私钥文件 `keys/update.secret`。
-2. **密钥托管原则**：
-   - **公钥**：配置于 `nsh.json` 中随客户端发行，用于在本地校验 `latest.json.sig`。
-   - **私钥（`.secret`）**：**严禁提交至 Git 仓库**。必须仅配置在 GitHub Actions 仓库密钥 **`NSH_UPDATE_SECRET_KEY`**（GitHub Secrets）中，并另行做好离线加密备份。
-
-### 4.2 多平台打包产物
-
-通过 `.github/workflows/release.yml` 执行 `nsh package`（当前 GitHub Actions 仅启用 **Windows** 构建矩阵，`macos-latest` 与 `ubuntu-latest` 已在工作流矩阵中以注释方式暂时禁用，需要时取消注释即可恢复）：
-
-| 平台 | 打包命令 | 产出形式 | 说明 |
-| --- | --- | --- | --- |
-| Windows | `nsh package --target windows` | `aPaste-<ver>-windows-x86_64-setup.exe`（单文件安装器）+ `aPaste-<ver>-windows-x86_64.zip`（便携归档 / 自动更新包） | 需 Runner 安装 Inno Setup 6（`iscc.exe`）；安装器支持免管理员权限安装、覆盖升级与干净卸载。便携 `.zip` 解压后包含静态链接的 `aPaste.exe`（零 `.dll` 依赖）与同级 `nsh/` 运行时目录（含 `bundle.nshc` 与 `app.json`），**不可将裸 `aPaste.exe` 单独抽离分发或运行** |
-| macOS | `nsh package --target macos` | `aPaste-<ver>-macos-<arch>.tar.gz` / `.zip`（内含 `.app`） | 包含完整原生二进制与前端资源 |
-| Linux | `nsh package --target linux` | `aPaste-<ver>-linux-<arch>.tar.gz` | 基于 GTK4 运行环境构建 |
-
-> **Windows 产物发布红线**：`.github/workflows/release.yml` 已通过按平台白名单与防线断言确保只发布版本化的 `aPaste-<ver>-windows-x86_64-setup.exe` 与 `aPaste-<ver>-windows-x86_64.zip`，自动过滤重复的 `aPaste.zip` 并拒绝上传目录内不可单独运行的裸 `aPaste.exe`。
-
-### 4.3 生成签名更新清单（`latest.json` 与 `latest.json.sig`）
-
-所有平台构建完成后，发布作业在统一收集产物目录执行 `nsh update-manifest`：
-
-```bash
-nsh update-manifest *.zip *.tar.gz \
-  --notes RELEASE_NOTES.md \
-  --key keys/update.secret \
-  --base-url https://github.com/carloscage2026/apaste/releases/download/vX.Y.Z \
-  -o dist
-```
-
-- **`latest.json`**：描述新版本号、发布说明、各 `<os>-<arch>` 目标产物的下载 URL、体积与校验和。
-- **`latest.json.sig`**：使用 `keys/update.secret` 对清单生成的 Ed25519 分离签名文件。
-
-> 若仓库尚未配置 `secrets.NSH_UPDATE_SECRET_KEY`，发布工作流仍会完成三端构建并上传 GitHub Release 产物，但会跳过 `latest.json` / `latest.json.sig` 生成步骤（并在日志中提示）。正式开启自动更新前务必补齐该 Secret。
-
-### 4.4 应用内更新生命周期
-
-客户端通过 `nsh/updater` 提供的四个核心接口协同完成无感或受控升级：
-
-1. **`checkForUpdate()`**：请求发布源的 `latest.json` 并使用内置公钥校验 `latest.json.sig`，比对版本与当前通道策略。
-2. **`downloadUpdate()`**：异步下载与当前平台/架构匹配的更新归档并校验完整性。
-3. **`installAndRestart()`**：当用户在提示弹窗/设置页点击「立即更新并重启」时，执行替换并重启 aPaste。
-4. **`installOnQuit()`**：对于已静默下载完成的更新包，支持延迟到用户主动退出应用时自动完成安装，避免打断当前剪贴与工作流。
+这两个地址和下面的公钥都编译进客户端，**已安装的旧版本无法通过更新获得改动**。
 
 ---
 
-## 5. 发布步骤清单（Release Checklist）
+## 4. 自动更新架构
+
+### 4.1 Ed25519 签名密钥
+
+更新清单用 Ed25519 签名，客户端用内置公钥验证，防止中间人篡改或未授权覆盖。
+
+- **公钥**有两处，必须一致：`keys/update.pub`，和 `crates/apaste-core/src/updater.rs` 里的 `UPDATE_PUBLIC_KEY_B64`。单元测试会检查两者相同，换密钥时只改一处会直接测试失败。
+- **私钥**是 32 字节种子的 base64。**严禁提交到 Git**（`keys/*.secret` 已被忽略）。它只保存在 GitHub Actions 仓库密钥 **`NSH_UPDATE_SECRET_KEY`** 中（名字沿用早期工具链，没有改），并另行做好离线加密备份。
+- **检查某个密钥是否对应内置公钥**：
+
+  ```bash
+  NSH_UPDATE_SECRET_KEY=<种子> cargo run -p apaste-core --bin apaste-manifest -- pubkey
+  ```
+
+- **生成新密钥对**（仅首次初始化或密钥轮换时，在可信环境执行；它不会覆盖已有文件）：
+
+  ```bash
+  cargo run -p apaste-core --bin apaste-manifest -- keygen --out keys/new
+  ```
+
+  然后把 `keys/new.pub` 的内容写入 `keys/update.pub` 和 `UPDATE_PUBLIC_KEY_B64`，把 `keys/new.secret` 的内容写入 GitHub 密钥，并删除本地的 `.secret` 文件。轮换之后，内置旧公钥的已发布版本验证不了新清单，用户需要手动安装一次新版本，所以轮换要尽早做。
+
+### 4.2 发布产物
+
+`.github/workflows/release.yml` 在 `windows-latest` 上构建，产出：
+
+| 文件 | 用途 |
+| --- | --- |
+| `aPaste-<ver>-windows-x86_64-setup.exe` | Inno Setup 安装器，首次安装用 |
+| `aPaste-<ver>-windows-x86_64.zip` | 只含 `aPaste.exe`，便携版，同时是自动更新的更新包 |
+| `latest.json` | 更新清单 |
+| `latest.json.sig` | 清单的 Ed25519 分离签名 |
+
+macOS 与 Linux 暂无发布构建。
+
+### 4.3 签名更新清单
+
+清单由发布工作流调用 `apaste-manifest sign`（源码 `crates/apaste-core/src/bin/apaste-manifest.rs`）生成：
+
+```json
+{
+  "version": "0.2.0-beta.2",
+  "notes": "<CHANGELOG.md 里对应版本的段落>",
+  "pub_date": "2026-12-11T03:00:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "https://github.com/carloscage2026/apaste/releases/download/v0.2.0-beta.2/aPaste-0.2.0-beta.2-windows-x86_64.zip",
+      "sha256": "<更新包的 SHA-256>",
+      "size": 13498454
+    }
+  }
+}
+```
+
+`latest.json.sig` 是对 `latest.json` **原始字节**的 Ed25519 签名（base64），客户端对下载到的字节原样验证，所以不能在发布后改动、重新格式化这个文件。
+
+签名工具有三道保护：
+
+1. **拒绝不匹配的密钥**：种子对应的公钥必须等于应用内置的公钥，否则不签，因为这样签出的清单所有客户端都会拒绝。
+2. **签完立即验证**：用客户端同一个函数验证刚写出的文件。
+3. **下载地址必须是 https**，且清单里必须带 SHA-256。
+
+发布工作流在发布后还会从公网地址取回清单，按客户端的方式验证签名，并确认更新包能下载、大小一致（`apaste-manifest verify`）。
+
+---
+
+## 5. 发布步骤清单
 
 ### 发布前检查
 
-- [ ] `main` 分支 CI（当前启用 `windows-latest`）全部通过。
-- [ ] Windows 实机冒烟测试通过（全局快捷键、剪贴板采集与隐私标记过滤、Direct Paste、托盘退出、升级覆盖）。
+- [ ] `main` 分支 CI（`windows-latest`、`macos-latest`）全部通过。
+- [ ] Windows 实机冒烟测试通过（全局快捷键、剪贴板采集与隐私标记过滤、Direct Paste、托盘常驻与退出、升级覆盖）。
 - [ ] 所有面向用户的变更已补充到 `CHANGELOG.md`。
+- [ ] 改动过签名、打包或发布工作流之后，先做一次**干跑**：在 GitHub 的 Actions 页面选择 *Release* → *Run workflow*，或
+
+  ```bash
+  gh workflow run release.yml --ref main
+  ```
+
+  干跑会用真实密钥构建、打包并签名，不发布任何东西。
 
 ### 版本号与标签发布
 
-1. 同步更新 `nsh.json` 与 `ext/apaste-native/Cargo.toml` 中的版本号为 `X.Y.Z`（或 `X.Y.Z-beta.N`），并运行一次 `cargo check --manifest-path ext/apaste-native/Cargo.toml` 更新 `Cargo.lock`。
-2. 在 `CHANGELOG.md` 中将 `[Unreleased]` 转换为 `## [X.Y.Z] - YYYY-MM-DD`，补充空 `[Unreleased]` 段。
+1. 修改根目录 `Cargo.toml` 的 `[workspace.package].version` 为 `X.Y.Z`（或 `X.Y.Z-beta.N`），运行 `cargo check` 更新 `Cargo.lock`。
+2. 在 `CHANGELOG.md` 中将 `[Unreleased]` 转换为 `## [X.Y.Z] - YYYY-MM-DD`，并补充空的 `[Unreleased]` 段。
 3. 提交发布准备变更：
+
    ```bash
-   git add nsh.json ext/apaste-native/Cargo.toml ext/apaste-native/Cargo.lock CHANGELOG.md
+   git add Cargo.toml Cargo.lock CHANGELOG.md
    git commit -m "chore(release): prepare vX.Y.Z"
    git push origin main
    ```
-4. 创建并推送带注释的语义化标签，触发 `.github/workflows/release.yml`：
+
+4. 等 `main` 上的 CI 通过，再创建并推送带注释的标签，触发发布工作流：
+
    ```bash
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
@@ -148,12 +164,11 @@ nsh update-manifest *.zip *.tar.gz \
 
 ### 发布后验证
 
-- [ ] 确认 GitHub Actions `Release` 工作流三端构建、`update-manifest` 签名与 Release 创建全部成功。
-- [ ] 确认 Release 页面包含 Windows（`aPaste-<ver>-windows-x86_64.zip`、`aPaste-<ver>-windows-x86_64-setup.exe`）以及 `latest.json`、`latest.json.sig`（若已重新启用 macOS / Linux 构建矩阵，则同步核对其 `.tar.gz` 归档）。
-- [ ] 若为 `-beta` / `-rc` 标签，核对 GitHub Release 已被标记为 **Pre-release**。
-- [ ] 核对 `beta-channel` Release 中的 `latest.json` 与 `latest.json.sig` 已更新为本次版本（`https://github.com/carloscage2026/apaste/releases/download/beta-channel/latest.json` 中的 `version` 字段）。
-- [ ] 在已安装测试版的客户端选择「测试版」通道并检查更新，确认不再报 `the package declares no such channel`。
-- [ ] 在旧版本客户端实测 `checkForUpdate()` -> `downloadUpdate()` -> `installAndRestart()` / `installOnQuit()` 完整链路。
+- [ ] `Release` 工作流全部成功，包括最后的 *Verify what clients will download* 步骤。
+- [ ] Release 页面包含 `.zip`、`-setup.exe`、`latest.json`、`latest.json.sig`。
+- [ ] 若为 `-beta` / `-rc` 标签，核对 Release 已被标记为 **Pre-release**，并且没有抢走 `Latest` 标记。
+- [ ] `beta-channel` Release 中的 `latest.json` 的 `version` 已更新为本次版本。
+- [ ] 在装着上一个版本的客户端上检查更新，确认能发现并安装本次版本。
 
 ---
 
@@ -162,11 +177,15 @@ nsh update-manifest *.zip *.tar.gz \
 当已发布版本出现严重崩溃、数据损坏或高危隐私缺陷时，按以下步骤快速止损：
 
 1. **立即切断自动更新入口**：
-   - 在 GitHub Releases 中将问题版本切换为 Draft / Prerelease，或移除问题 Release 资产中的 `latest.json`（对于 `stable` 版本，防止 `releases/latest/download/latest.json` 继续向存量用户推送坏版本）。
-2. **禁止复用坏版本号**：
-   - 严禁删除旧 tag 后用同一个 `vX.Y.Z` 重新发布（客户端与 CDN 可能已缓存该版本号或文件摘要）。
-3. **快速发布递增补丁版（Forward Rollback）**：
-   - 从最后一个已知稳定的提交拉出修复分支或 `git revert` 引入回归的提交。
-   - 按正常流程升级版本号至 **`vX.Y.(Z+1)`**（同步 `nsh.json` 与 `Cargo.toml`），推送新 tag 发布修复版本，使所有已升级的客户端通过 `nsh/updater` 自动平滑修复。
-4. **密钥泄露应急处理**：
-   - 若怀疑 `NSH_UPDATE_SECRET_KEY` 泄露，立即撤回异常 Release，使用 `nsh keygen` 生成新密钥对，更新 GitHub Secret 与客户端内置公钥并发布强制安全补丁版本。
+   - 把问题版本对应的 Release 切换为 Draft 或 Pre-release（正式版需要这一步，否则 `releases/latest/download/latest.json` 会继续推送坏版本）。
+   - 把 `beta-channel` 的 `latest.json` 与 `latest.json.sig` 换回上一个好版本的那一对：
+
+     ```bash
+     gh release download vX.Y.(Z-1) --pattern "latest.json*" --dir rollback
+     gh release upload beta-channel rollback/latest.json rollback/latest.json.sig --clobber
+     ```
+
+     已经升级到坏版本的用户不会被降级，客户端只提示更高的版本。
+2. **禁止复用坏版本号**：严禁删除旧 tag 后用同一个 `vX.Y.Z` 重新发布（客户端与 CDN 可能已缓存该版本号或文件摘要）。
+3. **快速发布递增版本（Forward Rollback）**：从最后一个已知稳定的提交拉出修复分支或 `git revert` 引入回归的提交，按正常流程升级版本号至 `X.Y.(Z+1)`（或下一个 `-beta.N`）并推送新标签，已升级的客户端会自动更新到修复版本。
+4. **密钥泄露应急处理**：若怀疑 `NSH_UPDATE_SECRET_KEY` 泄露，立即撤回异常 Release，按 4.1 生成新密钥对，更新 GitHub 密钥和客户端内置公钥，并发布安全补丁版本。内置旧公钥的版本无法自动升级，需要通知用户手动安装。
