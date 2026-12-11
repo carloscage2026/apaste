@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum width or height for generated card thumbnails.
 pub const MAX_THUMB_DIMENSION: u32 = 480;
@@ -67,6 +70,16 @@ impl MediaStore {
 
     /// Validate, decode, and persist an image blob plus its `<=480px` PNG thumbnail.
     pub fn save_image_and_thumb(&self, bytes: &[u8], content_hash: &str) -> Result<SavedImage> {
+        let clean_hash = content_hash.trim();
+        if clean_hash.is_empty()
+            || clean_hash.contains('/')
+            || clean_hash.contains('\\')
+            || clean_hash.contains("..")
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid media content_hash: {content_hash}"
+            )));
+        }
         let img = image::load_from_memory(bytes)?;
         let width = img.width();
         let height = img.height();
@@ -79,9 +92,9 @@ impl MediaStore {
             _ => ("png", encode_png(&img)?),
         };
 
-        let (p1, p2) = shard_prefix(content_hash);
-        let blob_rel = format!("blobs/{p1}/{p2}/{content_hash}.{ext}");
-        let thumb_rel = format!("thumbs/{p1}/{p2}/{content_hash}.png");
+        let (p1, p2) = shard_prefix(clean_hash);
+        let blob_rel = format!("blobs/{p1}/{p2}/{clean_hash}.{ext}");
+        let thumb_rel = format!("thumbs/{p1}/{p2}/{clean_hash}.png");
 
         let blob_abs = self.resolve_rel_path(&blob_rel)?;
         if !blob_abs.exists() {
@@ -179,6 +192,13 @@ impl MediaStore {
             if path.is_dir() {
                 removed += self.sweep_dir(&path, referenced, true)?;
             } else if path.is_file() {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".tmp_"))
+                {
+                    continue;
+                }
                 let rel = path
                     .strip_prefix(&self.root)
                     .ok()
@@ -230,7 +250,8 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("blob");
-    let tmp_name = format!(".tmp_{}_{file_name}", std::process::id());
+    let seq = TMP_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".tmp_{}_{}_{file_name}", std::process::id(), seq);
     let tmp_path = dest.with_file_name(tmp_name);
     fs::write(&tmp_path, bytes)?;
     if let Err(err) = fs::rename(&tmp_path, dest) {

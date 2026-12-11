@@ -41,13 +41,21 @@ pub fn should_skip_snapshot(snapshot: &ClipboardSnapshot, ignored_apps: &[Ignore
     }
 
     ignored_apps.iter().any(|ignored| {
-        let needle = ignored.app_id.trim();
-        if needle.is_empty() {
-            return false;
-        }
-        app_id.is_some_and(|v| v.eq_ignore_ascii_case(needle))
-            || app_basename.is_some_and(|v| v.eq_ignore_ascii_case(needle))
-            || app_name.is_some_and(|v| v.eq_ignore_ascii_case(needle))
+        let needle_id = ignored.app_id.trim();
+        let needle_base = path_basename(needle_id);
+        let needle_name = ignored.app_name.trim();
+
+        let matches_id = !needle_id.is_empty()
+            && (app_id.is_some_and(|v| v.eq_ignore_ascii_case(needle_id))
+                || app_basename.is_some_and(|v| v.eq_ignore_ascii_case(needle_id))
+                || app_name.is_some_and(|v| v.eq_ignore_ascii_case(needle_id)));
+        let matches_base = !needle_base.is_empty()
+            && (app_id.is_some_and(|v| v.eq_ignore_ascii_case(needle_base))
+                || app_basename.is_some_and(|v| v.eq_ignore_ascii_case(needle_base)));
+        let matches_name = !needle_name.is_empty()
+            && app_name.is_some_and(|v| v.eq_ignore_ascii_case(needle_name));
+
+        matches_id || matches_base || matches_name
     })
 }
 
@@ -95,5 +103,33 @@ mod tests {
             ..ClipboardSnapshot::default()
         };
         assert!(!should_skip_snapshot(&normal_snap, &list));
+    }
+
+    #[test]
+    fn matches_ignored_full_path_and_display_name() {
+        let list = vec![IgnoredApp {
+            app_id: r"C:\Program Files\Vault\SecretApp.exe".to_owned(),
+            app_name: "My Secret Vault".to_owned(),
+            created_at: 0,
+        }];
+        let by_basename = ClipboardSnapshot {
+            source_app: SourceAppInfo {
+                app_id: Some("secretapp.exe".to_owned()),
+                app_name: Some("Other".to_owned()),
+                app_icon_path: None,
+            },
+            ..ClipboardSnapshot::default()
+        };
+        assert!(should_skip_snapshot(&by_basename, &list));
+
+        let by_name = ClipboardSnapshot {
+            source_app: SourceAppInfo {
+                app_id: Some("com.unrelated.id".to_owned()),
+                app_name: Some("my secret vault".to_owned()),
+                app_icon_path: None,
+            },
+            ..ClipboardSnapshot::default()
+        };
+        assert!(should_skip_snapshot(&by_name, &list));
     }
 }

@@ -86,6 +86,24 @@ impl Database {
         if current_version < 3 {
             self.apply_v3()?;
         }
+        self.ensure_narrow_fts_update_trigger()?;
+        Ok(())
+    }
+
+    /// Narrow the FTS update trigger to content columns so high-frequency metadata updates
+    /// (`mark_used`, `toggle_pin`, `captured_at`) do not rebuild FTS5 trigrams.
+    fn ensure_narrow_fts_update_trigger(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "DROP TRIGGER IF EXISTS clip_items_au;
+             CREATE TRIGGER clip_items_au
+             AFTER UPDATE OF title, custom_title, plain_text, source_app_name, metadata_json
+             ON clip_items BEGIN
+                 INSERT INTO clip_items_fts(clip_items_fts, rowid, title, plain_text, source_app_name, metadata_json)
+                 VALUES ('delete', old.rowid, old.title, old.plain_text, old.source_app_name, old.metadata_json);
+                 INSERT INTO clip_items_fts(rowid, title, plain_text, source_app_name, metadata_json)
+                 VALUES (new.rowid, new.title, new.plain_text, new.source_app_name, new.metadata_json);
+             END;",
+        )?;
         Ok(())
     }
 
@@ -301,8 +319,10 @@ impl Database {
                      source_app_id = COALESCE(?3, source_app_id),
                      source_app_name = COALESCE(?4, source_app_name),
                      source_app_icon = COALESCE(?5, source_app_icon),
-                     source_accent = COALESCE(?6, source_accent)
-                 WHERE id = ?7",
+                     source_accent = COALESCE(?6, source_accent),
+                     blob_path = COALESCE(blob_path, ?7),
+                     thumb_path = COALESCE(thumb_path, ?8)
+                 WHERE id = ?9",
                 params![
                     ts,
                     i64::from(record.is_pinned),
@@ -310,6 +330,8 @@ impl Database {
                     record.source_app_name,
                     record.source_app_icon,
                     record.source_accent,
+                    record.blob_path,
+                    record.thumb_path,
                     id,
                 ],
             )?;
@@ -385,10 +407,13 @@ impl Database {
         if let Some(item_type) = params_in.item_type.as_deref().map(str::trim)
             && !item_type.is_empty()
             && !item_type.eq_ignore_ascii_case("all")
-            && let Some(parsed) = ClipType::parse_lossy(item_type)
         {
-            conditions.push("c.item_type = ?".to_owned());
-            values.push(Value::Text(parsed.as_str().to_owned()));
+            if let Some(parsed) = ClipType::parse_lossy(item_type) {
+                conditions.push("c.item_type = ?".to_owned());
+                values.push(Value::Text(parsed.as_str().to_owned()));
+            } else {
+                conditions.push("1 = 0".to_owned());
+            }
         }
 
         if let Some(pinboard_id) = params_in.pinboard_id.as_deref().map(str::trim)
@@ -421,19 +446,26 @@ impl Database {
             }
 
             if !fts_terms.is_empty() {
+                // Scope FTS5 search to user-visible text columns so raw JSON keys in
+                // `metadata_json` (e.g. `char_count`, `width`) never cause false positives.
+                let scoped = fts_terms
+                    .iter()
+                    .map(|t| format!("{{title plain_text source_app_name}} : {t}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 conditions.push(
                     "c.rowid IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?)"
                         .to_owned(),
                 );
-                values.push(Value::Text(fts_terms.join(" ")));
+                values.push(Value::Text(scoped));
             }
 
             for term in short_terms {
                 conditions.push(
                     "(instr(lower(coalesce(c.title, '')), ?) > 0
+                      OR instr(lower(coalesce(c.custom_title, '')), ?) > 0
                       OR instr(lower(coalesce(c.plain_text, '')), ?) > 0
-                      OR instr(lower(coalesce(c.source_app_name, '')), ?) > 0
-                      OR instr(lower(coalesce(c.metadata_json, '')), ?) > 0)"
+                      OR instr(lower(coalesce(c.source_app_name, '')), ?) > 0)"
                         .to_owned(),
                 );
                 for _ in 0..4 {
@@ -673,9 +705,10 @@ impl Database {
             let cutoff = now_ms() - i64::from(retention_days) * 86_400_000;
             let n = self.conn.execute(
                 "DELETE FROM clip_items
-                 WHERE is_pinned = 0
+                 WHERE deleted_at IS NULL
+                   AND is_pinned = 0
                    AND id NOT IN (SELECT clip_id FROM pinboard_items)
-                   AND updated_at < ?1",
+                   AND captured_at < ?1",
                 params![cutoff],
             )?;
             total_deleted += n as u64;
@@ -688,7 +721,7 @@ impl Database {
                      WHERE deleted_at IS NULL
                        AND is_pinned = 0
                        AND id NOT IN (SELECT clip_id FROM pinboard_items)
-                     ORDER BY updated_at DESC, rowid DESC
+                     ORDER BY captured_at DESC, rowid DESC
                      LIMIT -1 OFFSET ?1
                  )",
                 params![i64::from(max_items)],
@@ -1160,9 +1193,18 @@ impl Database {
         }
 
         let tx = self.conn.transaction()?;
+        // Use UPSERT instead of `INSERT OR REPLACE` so SQLite does NOT delete the row and
+        // fire `ON DELETE CASCADE` on `pinboard_items`.
         tx.execute(
-            "INSERT OR REPLACE INTO pinboards(id, name, color, sort_order, created_at, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO pinboards(id, name, color, sort_order, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 color = excluded.color,
+                 sort_order = excluded.sort_order,
+                 created_at = excluded.created_at,
+                 updated_at = excluded.updated_at,
+                 deleted_at = excluded.deleted_at",
             params![
                 remote.id,
                 remote.name,
@@ -1188,15 +1230,18 @@ impl Database {
     pub fn apply_remote_clip(&mut self, remote: &ClipItem) -> Result<(bool, bool)> {
         let existing = match self.get_item(&remote.id)? {
             Some(item) => Some(item),
-            None => self
+            None if remote.deleted_at.is_none() => self
                 .conn
                 .query_row(
-                    "SELECT id FROM clip_items WHERE content_hash = ?1 ORDER BY updated_at DESC LIMIT 1",
+                    "SELECT id FROM clip_items
+                     WHERE content_hash = ?1 AND deleted_at IS NULL
+                     ORDER BY updated_at DESC LIMIT 1",
                     params![remote.content_hash],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
                 .and_then(|id| self.get_item(&id).ok().flatten()),
+            None => None,
         };
 
         let remote_captured = if remote.captured_at > 0 {
@@ -1234,7 +1279,7 @@ impl Database {
             let merged_pinned = if remote.deleted_at.is_some() {
                 false
             } else {
-                remote.is_pinned || local.is_pinned
+                remote.is_pinned
             };
             let merged_use_count = remote.use_count.max(local.use_count);
             let merged_created = remote.created_at.min(local.created_at);
@@ -1519,5 +1564,66 @@ mod tests {
         let removed = db.clear_history(true).unwrap();
         assert_eq!(removed, 1);
         assert!(db.get_active_item(&c1.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn apply_remote_pinboard_update_preserves_pinboard_items() {
+        let mut db = Database::open_in_memory().unwrap();
+        let board = db.create_pinboard("Work", Some("#2563EB")).unwrap();
+        let clip = db.upsert_clip(text_record("important note")).unwrap();
+        db.assign_pinboard(&clip.id, &board.id).unwrap();
+
+        let mut remote = board.clone();
+        remote.name = "Work Renamed".to_owned();
+        remote.color = "#DC2626".to_owned();
+        remote.updated_at = board.updated_at + 500;
+        let applied = db.apply_remote_pinboard(&remote).unwrap();
+        assert!(applied);
+
+        let boards = db.list_pinboards().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].name, "Work Renamed");
+        assert_eq!(boards[0].item_count, 1);
+        let item = db.get_active_item(&clip.id).unwrap().unwrap();
+        assert_eq!(item.pinboard_ids, vec![board.id]);
+    }
+
+    #[test]
+    fn apply_remote_clip_allows_unpinning_when_remote_wins() {
+        let mut db = Database::open_in_memory().unwrap();
+        let clip = db.upsert_clip(text_record("pinned item")).unwrap();
+        let pinned = db.toggle_pin(&clip.id).unwrap();
+        assert!(pinned.is_pinned);
+
+        let mut remote = pinned.clone();
+        remote.is_pinned = false;
+        remote.updated_at = pinned.updated_at + 1000;
+        let (applied, _) = db.apply_remote_clip(&remote).unwrap();
+        assert!(applied);
+        let updated = db.get_active_item(&clip.id).unwrap().unwrap();
+        assert!(!updated.is_pinned);
+    }
+
+    #[test]
+    fn fts_search_ignores_metadata_json_keys_and_unknown_type_returns_empty() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.upsert_clip(text_record("hello world")).unwrap();
+
+        // metadata_json contains keys like "charCount" and "lineCount", which must not match.
+        let false_hit = db
+            .query_items(&QueryParams {
+                search: Some("charCount".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(false_hit.total, 0);
+
+        let unknown_type = db
+            .query_items(&QueryParams {
+                item_type: Some("nonexistent".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unknown_type.total, 0);
     }
 }

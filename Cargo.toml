@@ -29,7 +29,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 directories = "5"
 ed25519-dalek = "2"
 hmac = "0.12"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 pbkdf2 = { version = "0.12", features = ["hmac"] }
 quick-xml = "0.37"

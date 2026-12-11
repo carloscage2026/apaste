@@ -122,7 +122,12 @@ nsh test
 
 ### 应用图标
 
-`nsh.json` 的 `icon` 指向 `assets/icon.png`（Windows / Linux，图稿铺满画布）与 `assets/icon-macos.png`（macOS，图稿在透明画布内缩进到 824/1024）。nsh 只接受方形 PNG，不接受 SVG，所以 `assets/app-icon.svg` 是源文件，两个 PNG 是提交进仓库的生成物。修改 SVG 后用下面的命令重新生成（需要 `rsvg-convert` 与 ImageMagick 7 的 `magick`）：
+应用图标以 `assets/app-icon.svg` 为唯一源文件，同步生成三份图标资产以保持跨平台与托盘完全一致：
+- `assets/icon.png`（1024×1024 RGBA）：系统托盘图标（`crates/apaste-app/src/windows.rs` 的 `TRAY_ICON_PNG`）及 Linux 图标，同时作为 Windows `.ico` 的源图。
+- `assets/icon.ico`（含 `16 / 24 / 32 / 48 / 64 / 128 / 256` 多分辨率帧）：由 `crates/apaste-app/build.rs` 通过 `winresource` 嵌入 `apaste.exe` 资源 ID `1`（供文件资源管理器、任务栏、Alt+Tab 与 `gpui-fast-windows` 窗口图标使用），并由 `packaging/windows/apaste.iss` 嵌入安装器。
+- `assets/icon-macos.png`（1024×1024，图稿在透明画布内缩进到 824/1024）：macOS `.app` 图标。
+
+修改 `assets/app-icon.svg` 后需重新生成 `assets/icon.png`、`assets/icon-macos.png` 与 `assets/icon.ico`：
 
 ```bash
 rsvg-convert -w 1024 -h 1024 assets/app-icon.svg -o assets/icon.png
@@ -132,8 +137,7 @@ rsvg-convert -w 2048 -h 2048 assets/app-icon.svg \
 ```
 
 - 裁剪参数 `1792x1792+128+128` 对应 SVG 中圆角方块占 128 单位画布的 8–120 范围；改动 SVG 外框尺寸时需同步调整。
-- 嵌入 Windows `aPaste.exe` 的图标只能由 Windows 主机上的 `nsh package --target windows` 生成（release 工作流本来就跑在 `windows-latest`），在 macOS 上打 Windows 包不会嵌入图标。
-- 系统托盘图标（`App.tsx` 的 `Tray.set`）直接复用 `assets/icon.png`，与应用图标保持一致。
+- 系统托盘图标、Windows 可执行文件/任务栏/窗口图标与安装包图标统一源自 `assets/icon.png`。
 
 ---
 

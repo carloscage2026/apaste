@@ -51,7 +51,9 @@ pub struct CoreEngine {
     stack: Mutex<PasteStack>,
     creds: CredentialStore,
     revision: AtomicU64,
+    capture_count: AtomicU64,
     sync_in_progress: AtomicBool,
+    monitoring_paused: AtomicBool,
 }
 
 impl CoreEngine {
@@ -89,8 +91,22 @@ impl CoreEngine {
             stack: Mutex::new(PasteStack::new()),
             creds,
             revision: AtomicU64::new(1),
+            capture_count: AtomicU64::new(0),
             sync_in_progress: AtomicBool::new(false),
+            monitoring_paused: AtomicBool::new(false),
         }))
+    }
+
+    pub fn capture_count(&self) -> u64 {
+        self.capture_count.load(Ordering::Acquire)
+    }
+
+    pub fn is_monitoring_paused(&self) -> bool {
+        self.monitoring_paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_monitoring_paused(&self, paused: bool) {
+        self.monitoring_paused.store(paused, Ordering::Release);
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -113,6 +129,9 @@ impl CoreEngine {
     /// saves media/thumb, upserts into SQLite, enqueues into Paste Stack if enabled,
     /// and enforces retention.
     pub fn ingest_snapshot(&self, snapshot: ClipboardSnapshot) -> Result<Option<ClipItem>> {
+        if self.is_monitoring_paused() {
+            return Ok(None);
+        }
         let ignored = {
             let db = self.db.lock().map_err(|_| CoreError::LockPoisoned)?;
             db.list_ignored_apps()?
@@ -210,24 +229,32 @@ impl CoreEngine {
             return Ok(None);
         };
 
-        let item = {
+        let (item, pruned_active_ids) = {
             let mut db = self.db.lock().map_err(|_| CoreError::LockPoisoned)?;
             let inserted = db.upsert_clip(record)?;
             let settings = db.get_settings()?;
-            if db.enforce_retention(settings.max_items, settings.retention_days)? > 0 {
-                let refs = db.referenced_media_paths()?;
-                let _ = self.media.cleanup_orphans(&refs);
-            }
-            inserted
+            let active_ids =
+                if db.enforce_retention(settings.max_items, settings.retention_days)? > 0 {
+                    let refs = db.referenced_media_paths()?;
+                    let _ = self.media.cleanup_orphans(&refs);
+                    Some(db.active_clip_ids()?)
+                } else {
+                    None
+                };
+            (inserted, active_ids)
         };
 
         {
             let mut stack = self.stack.lock().map_err(|_| CoreError::LockPoisoned)?;
+            if let Some(ids) = pruned_active_ids {
+                stack.retain_existing(&ids);
+            }
             if stack.is_enabled() {
                 stack.push(item.id.clone());
             }
         }
 
+        self.capture_count.fetch_add(1, Ordering::AcqRel);
         self.bump_revision();
         Ok(Some(item))
     }
@@ -435,6 +462,17 @@ impl CoreEngine {
         self.paste_stack_state()
     }
 
+    pub fn remove_paste_stack_at(&self, index: usize) -> Result<PasteStackState> {
+        let removed = {
+            let mut stack = self.stack.lock().map_err(|_| CoreError::LockPoisoned)?;
+            stack.remove_at(index)
+        };
+        if removed {
+            self.bump_revision();
+        }
+        self.paste_stack_state()
+    }
+
     pub fn clear_paste_stack(&self) -> Result<PasteStackState> {
         {
             let mut stack = self.stack.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -461,7 +499,9 @@ impl CoreEngine {
                 break;
             }
         }
-        self.bump_revision();
+        if popped.is_some() {
+            self.bump_revision();
+        }
         Ok(popped)
     }
 
@@ -473,15 +513,23 @@ impl CoreEngine {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<AppSettings> {
-        let saved = {
+        let (saved, pruned_active_ids) = {
             let mut db = self.db.lock().map_err(|_| CoreError::LockPoisoned)?;
             let normalized = db.save_settings(settings)?;
-            if db.enforce_retention(normalized.max_items, normalized.retention_days)? > 0 {
-                let refs = db.referenced_media_paths()?;
-                let _ = self.media.cleanup_orphans(&refs);
-            }
-            normalized
+            let active_ids =
+                if db.enforce_retention(normalized.max_items, normalized.retention_days)? > 0 {
+                    let refs = db.referenced_media_paths()?;
+                    let _ = self.media.cleanup_orphans(&refs);
+                    Some(db.active_clip_ids()?)
+                } else {
+                    None
+                };
+            (normalized, active_ids)
         };
+        if let Some(ids) = pruned_active_ids {
+            let mut stack = self.stack.lock().map_err(|_| CoreError::LockPoisoned)?;
+            stack.retain_existing(&ids);
+        }
         self.bump_revision();
         Ok(saved)
     }
@@ -533,20 +581,31 @@ impl CoreEngine {
             self.creds.set(PASSPHRASE_KEY_NAME, pass)?;
         }
 
+        let passphrase_updated = secrets
+            .encryption_passphrase
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
         {
             let mut db = self.db.lock().map_err(|_| CoreError::LockPoisoned)?;
             let prev = db.get_s3_config()?;
-            let target_changed = prev.endpoint != config.endpoint
-                || prev.bucket != config.bucket
+            let prev_ep = prev.endpoint.trim().trim_end_matches('/');
+            let next_ep = config.endpoint.trim().trim_end_matches('/');
+            let target_changed = prev_ep != next_ep
+                || prev.region.trim() != config.region.trim()
+                || prev.bucket.trim() != config.bucket.trim()
                 || prev.normalized_prefix() != config.normalized_prefix();
-            let encryption_enabled_now = !prev.encryption_enabled && config.encryption_enabled;
-            let images_enabled_now = !prev.sync_images && config.sync_images;
+            let encryption_changed = (!prev.encryption_enabled && config.encryption_enabled)
+                || (config.encryption_enabled && passphrase_updated);
+            let images_expanded = (!prev.sync_images && config.sync_images)
+                || (config.sync_images
+                    && prev.max_blob_mb != 0
+                    && (config.max_blob_mb == 0 || config.max_blob_mb > prev.max_blob_mb));
 
-            if target_changed || encryption_enabled_now || images_enabled_now {
+            if target_changed || encryption_changed || images_expanded {
                 db.delete_sync_meta("last_push_ms")?;
                 db.delete_sync_meta("remote_object_cache")?;
             }
-            if target_changed || encryption_enabled_now {
+            if target_changed || encryption_changed {
                 db.clear_uploaded_blobs()?;
             }
             db.save_s3_config(config)?;
@@ -587,13 +646,20 @@ impl CoreEngine {
             let _ = db.save_sync_status(&status);
         }
 
-        let result = {
-            let mut db = self.db.lock().map_err(|_| CoreError::LockPoisoned)?;
-            sync::run_sync_cycle(&mut db, &self.media, &self.creds)
-        };
+        let result = sync::run_sync_cycle(&self.db, &self.media, &self.creds);
 
         match result {
-            Ok((status, mutated)) => {
+            Ok((status, mutated, any_deleted)) => {
+                if any_deleted
+                    && let Ok(active_ids) = self
+                        .db
+                        .lock()
+                        .map_err(|_| CoreError::LockPoisoned)
+                        .and_then(|db| db.active_clip_ids())
+                    && let Ok(mut stack) = self.stack.lock()
+                {
+                    stack.retain_existing(&active_ids);
+                }
                 if mutated {
                     self.bump_revision();
                 }

@@ -21,6 +21,7 @@ apaste-core.workspace = true
 apaste-platform.workspace = true
 chrono.workspace = true
 gpui-kit.workspace = true
+raw-window-handle = "0.6"
 rust-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true

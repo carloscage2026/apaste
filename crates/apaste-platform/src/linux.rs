@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub struct LinuxPlatform {
     last_written_hash: Arc<Mutex<Option<String>>>,
+    write_clipboard_holder: Mutex<Option<arboard::Clipboard>>,
     watcher_stop: Arc<AtomicBool>,
 }
 
@@ -20,6 +21,7 @@ impl LinuxPlatform {
     pub fn new() -> Self {
         Self {
             last_written_hash: Arc::new(Mutex::new(None)),
+            write_clipboard_holder: Mutex::new(None),
             watcher_stop: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -45,7 +47,7 @@ impl LinuxPlatform {
         ActiveDisplayContext::default()
     }
 
-    pub fn activate_drawer_window(&self, _title_hint: &str) {}
+    pub fn activate_drawer_window(&self, _hwnd_hint: Option<isize>, _title_hint: &str) {}
 
     pub fn start_clipboard_watcher(
         &self,
@@ -58,20 +60,37 @@ impl LinuxPlatform {
         std::thread::Builder::new()
             .name("apaste-linux-clipboard".to_owned())
             .spawn(move || {
-                let mut last_seen_hash: Option<String> = None;
+                let mut cb = arboard::Clipboard::new().ok();
+                // Seed initial fingerprint so pre-existing clipboard content is not ingested on launch.
+                let mut last_seen_hash: Option<String> =
+                    cb.as_mut().and_then(read_linux_clipboard).map(|(_, fp)| fp);
                 while !stop.load(Ordering::Acquire) {
-                    if let Some((snap, fp)) = read_linux_clipboard() {
-                        let is_self = last_written
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .is_some_and(|w| w == fp);
-                        if !is_self && last_seen_hash.as_deref() != Some(fp.as_str()) {
-                            last_seen_hash = Some(fp);
-                            on_snapshot(snap);
+                    if cb.is_none() {
+                        cb = arboard::Clipboard::new().ok();
+                    }
+                    if let Some(ref mut clip) = cb
+                        && let Some((snap, fp)) = read_linux_clipboard(clip)
+                    {
+                        if last_seen_hash.as_deref() != Some(fp.as_str()) {
+                            last_seen_hash = Some(fp.clone());
+                            let is_self = last_written
+                                .lock()
+                                .ok()
+                                .map(|mut g| {
+                                    if g.as_deref() == Some(fp.as_str()) {
+                                        *g = None;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if !is_self {
+                                on_snapshot(snap);
+                            }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(400));
                 }
             })
             .map_err(|e| PlatformError::Clipboard(e.to_string()))?;
@@ -83,32 +102,44 @@ impl LinuxPlatform {
     }
 
     pub fn write_clipboard(&self, payload: &PastePayload) -> Result<()> {
-        let mut cb =
-            arboard::Clipboard::new().map_err(|e| PlatformError::Clipboard(e.to_string()))?;
+        let mut guard = self
+            .write_clipboard_holder
+            .lock()
+            .map_err(|_| PlatformError::Clipboard("clipboard mutex poisoned".to_owned()))?;
+        if guard.is_none() {
+            *guard = Some(
+                arboard::Clipboard::new().map_err(|e| PlatformError::Clipboard(e.to_string()))?,
+            );
+        }
+        let Some(cb) = guard.as_mut() else {
+            return Err(PlatformError::Clipboard("clipboard unavailable".to_owned()));
+        };
         let fp = match payload {
             PastePayload::Text(text) => {
                 cb.set_text(text.clone())
                     .map_err(|e| PlatformError::Clipboard(e.to_string()))?;
-                sha256_hex(text.as_bytes())
+                text_fingerprint(Some(text), None)
             }
             PastePayload::RichText { plain, html } => {
                 cb.set_html(html.clone(), Some(plain.clone()))
                     .map_err(|e| PlatformError::Clipboard(e.to_string()))?;
-                sha256_hex(plain.as_bytes())
+                text_fingerprint(Some(plain), Some(html))
             }
             PastePayload::ImagePng(png) => {
                 let img = image::load_from_memory(png)
                     .map_err(|e| PlatformError::Clipboard(e.to_string()))?
                     .to_rgba8();
                 let (w, h) = img.dimensions();
+                let raw = img.into_raw();
+                let fp = rgba_fingerprint(w as usize, h as usize, &raw);
                 let data = arboard::ImageData {
                     width: w as usize,
                     height: h as usize,
-                    bytes: Cow::Owned(img.into_raw()),
+                    bytes: Cow::Owned(raw),
                 };
                 cb.set_image(data)
                     .map_err(|e| PlatformError::Clipboard(e.to_string()))?;
-                sha256_hex(png)
+                fp
             }
             PastePayload::Files(paths) => {
                 let pb: Vec<std::path::PathBuf> = paths.iter().map(Into::into).collect();
@@ -118,8 +149,8 @@ impl LinuxPlatform {
                 sha256_hex(paths.join("\n").as_bytes())
             }
         };
-        if let Ok(mut guard) = self.last_written_hash.lock() {
-            *guard = Some(fp);
+        if let Ok(mut w) = self.last_written_hash.lock() {
+            *w = Some(fp);
         }
         Ok(())
     }
@@ -138,8 +169,19 @@ impl LinuxPlatform {
     }
 }
 
-fn read_linux_clipboard() -> Option<(ClipboardSnapshot, String)> {
-    let mut cb = arboard::Clipboard::new().ok()?;
+fn text_fingerprint(plain: Option<&str>, html: Option<&str>) -> String {
+    sha256_hex(format!("{}\0{}", plain.unwrap_or(""), html.unwrap_or("")).as_bytes())
+}
+
+fn rgba_fingerprint(width: usize, height: usize, bytes: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(16 + bytes.len());
+    buf.extend_from_slice(&(width as u64).to_le_bytes());
+    buf.extend_from_slice(&(height as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+    sha256_hex(&buf)
+}
+
+fn read_linux_clipboard(cb: &mut arboard::Clipboard) -> Option<(ClipboardSnapshot, String)> {
     if let Ok(files) = cb.get().file_list()
         && !files.is_empty()
     {
@@ -158,17 +200,14 @@ fn read_linux_clipboard() -> Option<(ClipboardSnapshot, String)> {
         ));
     }
     if let Ok(img) = cb.get_image() {
-        let rgba = image::RgbaImage::from_raw(
-            img.width as u32,
-            img.height as u32,
-            img.bytes.into_owned(),
-        )?;
+        let raw = img.bytes.into_owned();
+        let fp = rgba_fingerprint(img.width, img.height, &raw);
+        let rgba = image::RgbaImage::from_raw(img.width as u32, img.height as u32, raw)?;
         let mut out = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(rgba)
             .write_to(&mut out, image::ImageFormat::Png)
             .ok()?;
         let png = out.into_inner();
-        let fp = sha256_hex(&png);
         return Some((
             ClipboardSnapshot {
                 image_bytes: Some(png),
@@ -183,14 +222,7 @@ fn read_linux_clipboard() -> Option<(ClipboardSnapshot, String)> {
     if text.is_none() && html.is_none() {
         return None;
     }
-    let fp = sha256_hex(
-        format!(
-            "{}\0{}",
-            text.as_deref().unwrap_or(""),
-            html.as_deref().unwrap_or("")
-        )
-        .as_bytes(),
-    );
+    let fp = text_fingerprint(text.as_deref(), html.as_deref());
     Some((
         ClipboardSnapshot {
             plain_text: text,

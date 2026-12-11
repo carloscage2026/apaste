@@ -32,6 +32,10 @@ impl PasteStack {
         self.queue.retain(|id| id != item_id);
     }
 
+    pub fn remove_at(&mut self, index: usize) -> bool {
+        self.queue.remove(index).is_some()
+    }
+
     pub fn retain_existing(&mut self, existing: &HashSet<String>) {
         self.queue.retain(|id| existing.contains(id));
     }
@@ -72,5 +76,16 @@ mod tests {
         stack.clear();
         assert!(stack.is_empty());
         assert!(stack.is_enabled());
+    }
+
+    #[test]
+    fn remove_at_removes_only_targeted_duplicate_slot() {
+        let mut stack = PasteStack::new();
+        stack.push("a".into());
+        stack.push("b".into());
+        stack.push("a".into());
+        assert!(stack.remove_at(2));
+        assert_eq!(stack.item_ids(), vec!["a".to_owned(), "b".to_owned()]);
+        assert!(!stack.remove_at(99));
     }
 }

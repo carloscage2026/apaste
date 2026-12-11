@@ -1,5 +1,135 @@
 //! Bidirectional mapping between W3C physical key codes, Win32 virtual keys,
-//! and macOS `CGKeyCode` values.
+//! and macOS `CGKeyCode` values, plus Windows shortcut-capture swallow state.
+
+use serde::{Deserialize, Serialize};
+
+/// Modifier flags carried by a natively captured key event during shortcut recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedKeyModifiers {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub platform: bool,
+    pub alt_graph: bool,
+}
+
+/// Hardware key event emitted by an OS-level shortcut capture hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedKeyEvent {
+    pub is_down: bool,
+    pub code: String,
+    pub modifiers: CapturedKeyModifiers,
+}
+
+/// Returns `true` when `code` represents a standalone modifier key.
+#[must_use]
+pub fn is_modifier_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ControlLeft"
+            | "ControlRight"
+            | "AltLeft"
+            | "AltRight"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "MetaLeft"
+            | "MetaRight"
+    )
+}
+
+const WIN_LEFT_BIT: u8 = 0b01;
+const WIN_RIGHT_BIT: u8 = 0b10;
+
+/// Windows keys whose key-down the capture hook swallowed and that are still held.
+///
+/// The system never sees a swallowed key-down, so `GetAsyncKeyState` reports that Win key as
+/// released. The hook therefore tracks swallowed Win keys explicitly and merges them into
+/// subsequent captured events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinSwallowState(u8);
+
+impl WinSwallowState {
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & (WIN_LEFT_BIT | WIN_RIGHT_BIT))
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    #[must_use]
+    pub fn transition(self, code: &str, is_down: bool) -> (Self, bool) {
+        let bit = match code {
+            "MetaLeft" => WIN_LEFT_BIT,
+            "MetaRight" => WIN_RIGHT_BIT,
+            _ => return (self, false),
+        };
+        if is_down {
+            (Self(self.0 | bit), true)
+        } else {
+            (Self(self.0 & !bit), (self.0 & bit) != 0)
+        }
+    }
+}
+
+/// Decides whether the capture hook swallows a key event and returns the updated Win state.
+#[must_use]
+pub fn capture_decision(
+    state: WinSwallowState,
+    code: &str,
+    is_down: bool,
+) -> (WinSwallowState, bool) {
+    if matches!(code, "MetaLeft" | "MetaRight") {
+        state.transition(code, is_down)
+    } else {
+        (state, !is_modifier_code(code))
+    }
+}
+
+/// Raw OS modifier state reported via `GetAsyncKeyState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawModifierState {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub alt_graph: bool,
+}
+
+/// Merges OS-reported modifiers with swallowed Win state and the current key transition.
+#[must_use]
+pub fn build_captured_modifiers(
+    raw: RawModifierState,
+    win_after: WinSwallowState,
+    code: &str,
+    is_down: bool,
+) -> CapturedKeyModifiers {
+    let mut control = raw.control;
+    let mut alt = raw.alt;
+    let mut shift = raw.shift;
+    let mut platform = raw.win || win_after.any();
+    match code {
+        "ControlLeft" | "ControlRight" => control = is_down,
+        "AltLeft" | "AltRight" => alt = is_down,
+        "ShiftLeft" | "ShiftRight" => shift = is_down,
+        "MetaLeft" | "MetaRight" => platform = is_down || win_after.any(),
+        _ => {}
+    }
+    CapturedKeyModifiers {
+        control,
+        alt,
+        shift,
+        platform,
+        alt_graph: raw.alt_graph,
+    }
+}
 
 /// Map a Win32 virtual-key code (+ `extended` flag from `LLKHF_EXTENDED`) to a W3C physical `code`.
 pub fn win32_vk_to_w3c_code(vk: u32, extended: bool) -> Option<&'static str> {
@@ -52,6 +182,18 @@ pub fn win32_vk_to_w3c_code(vk: u32, extended: bool) -> Option<&'static str> {
         0x79 => Some("F10"),
         0x7A => Some("F11"),
         0x7B => Some("F12"),
+        0x7C => Some("F13"),
+        0x7D => Some("F14"),
+        0x7E => Some("F15"),
+        0x7F => Some("F16"),
+        0x80 => Some("F17"),
+        0x81 => Some("F18"),
+        0x82 => Some("F19"),
+        0x83 => Some("F20"),
+        0x84 => Some("F21"),
+        0x85 => Some("F22"),
+        0x86 => Some("F23"),
+        0x87 => Some("F24"),
         0x20 => Some("Space"),
         0x09 => Some("Tab"),
         0x0D => Some("Enter"),
@@ -122,6 +264,18 @@ pub fn key_name_to_win32_vk(key: &str) -> Option<u16> {
         "f10" => Some(0x79),
         "f11" => Some(0x7A),
         "f12" => Some(0x7B),
+        "f13" => Some(0x7C),
+        "f14" => Some(0x7D),
+        "f15" => Some(0x7E),
+        "f16" => Some(0x7F),
+        "f17" => Some(0x80),
+        "f18" => Some(0x81),
+        "f19" => Some(0x82),
+        "f20" => Some(0x83),
+        "f21" => Some(0x84),
+        "f22" => Some(0x85),
+        "f23" => Some(0x86),
+        "f24" => Some(0x87),
         "space" => Some(0x20),
         "tab" => Some(0x09),
         "enter" => Some(0x0D),
@@ -276,5 +430,25 @@ mod tests {
         assert_eq!(key_name_to_win32_vk("v"), Some(0x56));
         assert_eq!(macos_keycode_to_w3c_code(0x09), Some("KeyV"));
         assert_eq!(w3c_code_to_key_name("KeyV").as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn win_swallow_state_tracks_win_v_capture_combo() {
+        let state = WinSwallowState::default();
+        let (state, swallow_win_down) = capture_decision(state, "MetaLeft", true);
+        assert!(swallow_win_down);
+        assert!(state.any());
+
+        // OS GetAsyncKeyState cannot see the swallowed Win key, yet KeyV must carry platform=true.
+        let (state, swallow_v_down) = capture_decision(state, "KeyV", true);
+        assert!(swallow_v_down);
+        let mods = build_captured_modifiers(RawModifierState::default(), state, "KeyV", true);
+        assert!(mods.platform);
+        assert!(!mods.control && !mods.alt && !mods.shift);
+
+        // Releasing MetaLeft clears the swallowed bit and swallows the key-up.
+        let (state, swallow_win_up) = capture_decision(state, "MetaLeft", false);
+        assert!(swallow_win_up);
+        assert!(!state.any());
     }
 }

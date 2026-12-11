@@ -3,6 +3,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroize;
+
+static CRED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const KEYRING_SERVICE: &str = "dev.apaste.app";
 pub const SECRET_KEY_NAME: &str = "s3_secret_access_key";
@@ -23,6 +27,12 @@ impl SecretString {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -120,15 +130,27 @@ impl CredentialStore {
             fs::create_dir_all(parent)?;
         }
         let payload = serde_json::to_vec_pretty(map)?;
-        let tmp = self
-            .fallback_path
-            .with_file_name(format!(".tmp_{}_credentials.json", std::process::id()));
-        fs::write(&tmp, payload)?;
+        let seq = CRED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.fallback_path.with_file_name(format!(
+            ".tmp_{}_{}_credentials.json",
+            std::process::id(),
+            seq
+        ));
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            let _ = fs::set_permissions(&tmp, perms);
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&payload)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp, payload)?;
         }
         if let Err(err) = fs::rename(&tmp, &self.fallback_path) {
             let _ = fs::remove_file(&tmp);

@@ -1,4 +1,5 @@
 pub mod autostart;
+pub mod codecs;
 pub mod display;
 pub mod error;
 pub mod hotkey;
@@ -13,9 +14,10 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use crate::display::ActiveDisplayContext;
+use crate::display::{ActiveDisplayContext, NativeDisplayHint};
 use crate::error::Result;
 use crate::hotkey::{HotkeyId, HotkeySpec};
+use crate::keycodes::CapturedKeyEvent;
 use apaste_core::media::MediaStore;
 use apaste_core::model::{ClipItem, ClipType, ClipboardSnapshot};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -66,12 +68,28 @@ pub enum PastePayload {
 }
 
 /// Build a `PastePayload` from a `ClipItem` and `MediaStore`.
+///
+/// Images always yield `PastePayload::ImagePng` even when `plain_text_only` is set (such as
+/// when the user enables `plain_text_default` in Settings), because turning an image into its
+/// synthetic `"Image (WxH)"` title text would break image pasting.
 pub fn build_paste_payload(
     clip: &ClipItem,
     media: &MediaStore,
     plain_text_only: bool,
 ) -> Option<PastePayload> {
+    if clip.item_type == ClipType::Image {
+        let rel = clip.blob_path.as_deref().or(clip.thumb_path.as_deref())?;
+        let png = media.read_png_bytes(rel).ok()?;
+        return Some(PastePayload::ImagePng(png));
+    }
+
     if plain_text_only {
+        if clip.item_type == ClipType::File
+            && let Some(ref paths) = clip.metadata.file_paths
+            && !paths.is_empty()
+        {
+            return Some(PastePayload::Text(paths.join("\n")));
+        }
         let text = clip
             .plain_text
             .clone()
@@ -80,11 +98,6 @@ pub fn build_paste_payload(
     }
 
     match clip.item_type {
-        ClipType::Image => {
-            let rel = clip.blob_path.as_deref().or(clip.thumb_path.as_deref())?;
-            let png = media.read_png_bytes(rel).ok()?;
-            Some(PastePayload::ImagePng(png))
-        }
         ClipType::File => {
             if let Some(ref paths) = clip.metadata.file_paths
                 && !paths.is_empty()
@@ -262,13 +275,37 @@ impl PlatformService {
         self.inner.active_display_context()
     }
 
-    pub fn activate_drawer_window(&self, title_hint: &str) {
-        self.inner.activate_drawer_window(title_hint);
+    pub fn list_native_displays(&self) -> Vec<NativeDisplayHint> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.list_native_displays()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub fn start_outside_click_monitor(&self) {
+    pub fn activate_drawer_window(&self, hwnd_hint: Option<isize>, title_hint: &str) {
+        self.inner.activate_drawer_window(hwnd_hint, title_hint);
+    }
+
+    pub fn hide_window_immediately(&self, #[allow(unused_variables)] hwnd: isize) {
         #[cfg(target_os = "windows")]
-        self.inner.start_outside_click_monitor();
+        self.inner.hide_window_immediately(hwnd);
+    }
+
+    pub fn apply_window_icon(&self, #[allow(unused_variables)] hwnd: isize) {
+        #[cfg(target_os = "windows")]
+        self.inner.apply_window_icon(hwnd);
+    }
+
+    pub fn start_outside_click_monitor(
+        &self,
+        #[allow(unused_variables)] drawer_hwnd: Option<isize>,
+    ) {
+        #[cfg(target_os = "windows")]
+        self.inner.start_outside_click_monitor(drawer_hwnd);
     }
 
     pub fn stop_outside_click_monitor(&self) {
@@ -284,6 +321,33 @@ impl PlatformService {
         #[cfg(not(target_os = "windows"))]
         {
             false
+        }
+    }
+
+    pub fn start_shortcut_capture(&self) -> Result<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.start_shortcut_capture()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(false)
+        }
+    }
+
+    pub fn stop_shortcut_capture(&self) {
+        #[cfg(target_os = "windows")]
+        self.inner.stop_shortcut_capture();
+    }
+
+    pub fn drain_captured_keys(&self) -> Vec<CapturedKeyEvent> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.drain_captured_keys()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Vec::new()
         }
     }
 
@@ -347,8 +411,65 @@ impl Default for PlatformService {
 
 impl Drop for PlatformService {
     fn drop(&mut self) {
+        self.stop_shortcut_capture();
         self.stop_outside_click_monitor();
         self.unregister_all_native_hotkeys();
         self.stop_clipboard_watcher();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use apaste_core::model::ClipMetadata;
+    use std::io::Cursor;
+
+    #[test]
+    fn build_paste_payload_keeps_image_even_in_plain_text_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "apaste_platform_payload_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let media = MediaStore::new(dir.clone()).unwrap();
+
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let stored = media
+            .save_image_and_thumb(png.get_ref(), "test_img_hash")
+            .unwrap();
+
+        let clip = ClipItem {
+            id: "img1".to_owned(),
+            content_hash: "test_img_hash".to_owned(),
+            item_type: ClipType::Image,
+            title: "Image 2x2".to_owned(),
+            custom_title: None,
+            plain_text: Some("Image 2x2".to_owned()),
+            rich_content: None,
+            blob_path: Some(stored.blob_rel_path),
+            thumb_path: Some(stored.thumb_rel_path),
+            metadata: ClipMetadata::default(),
+            source_app_id: None,
+            source_app_name: None,
+            source_app_icon: None,
+            source_accent: None,
+            is_pinned: false,
+            use_count: 0,
+            created_at: 0,
+            captured_at: 0,
+            updated_at: 0,
+            last_used_at: None,
+            deleted_at: None,
+            pinboard_ids: Vec::new(),
+        };
+
+        let payload = build_paste_payload(&clip, &media, true);
+        assert!(matches!(payload, Some(PastePayload::ImagePng(bytes)) if !bytes.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,13 +10,16 @@ use credentials::{CredentialStore, PASSPHRASE_KEY_NAME, SECRET_KEY_NAME};
 use crypto::{decrypt_envelope, encrypt_envelope, is_encrypted_envelope};
 use s3_client::S3Client;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedRemoteObject {
     marker: String,
     updated_at: i64,
+    #[serde(default)]
+    content_hash: Option<String>,
 }
 
 /// Optional secret updates submitted when saving S3 configuration.
@@ -80,16 +83,40 @@ pub fn test_connection(
     }
 }
 
-/// Execute one incremental Snapshot -> Pull -> Push S3 sync cycle.
+/// Execute one incremental Snapshot -> Pull -> Push S3 sync cycle without holding
+/// the `Database` lock across S3 network I/O.
+///
+/// Returns `(status, local_mutated, any_deleted)`.
 pub fn run_sync_cycle(
-    db: &mut Database,
+    db_mutex: &Mutex<Database>,
     media: &MediaStore,
     creds: &CredentialStore,
-) -> Result<(SyncStatus, bool)> {
-    let config = db.get_s3_config()?;
-    if !config.enabled {
-        return Err(CoreError::Sync("Cloud Sync is disabled".to_owned()));
-    }
+) -> Result<(SyncStatus, bool, bool)> {
+    let (config, last_push_ms, mut remote_cache, pending_boards, pending_clips) = {
+        let db = db_mutex.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let config = db.get_s3_config()?;
+        if !config.enabled {
+            return Err(CoreError::Sync("Cloud Sync is disabled".to_owned()));
+        }
+        let last_push_ms: i64 = db
+            .get_sync_meta("last_push_ms")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let remote_cache: HashMap<String, CachedRemoteObject> = db
+            .get_sync_meta("remote_object_cache")?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        // 1. Snapshot dirty local records BEFORE pulling so concurrent captures aren't skipped.
+        let pending_boards = db.list_pinboards_modified_since(last_push_ms)?;
+        let pending_clips = db.list_clips_modified_since(last_push_ms)?;
+        (
+            config,
+            last_push_ms,
+            remote_cache,
+            pending_boards,
+            pending_clips,
+        )
+    };
 
     let secret = creds
         .get(SECRET_KEY_NAME)?
@@ -112,24 +139,13 @@ pub fn run_sync_cycle(
     )?;
 
     let prefix = config.normalized_prefix();
-    let last_push_ms: i64 = db
-        .get_sync_meta("last_push_ms")?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let mut remote_cache: HashMap<String, CachedRemoteObject> = db
-        .get_sync_meta("remote_object_cache")?
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-
-    // 1. Snapshot dirty local records BEFORE pulling so concurrent captures aren't skipped.
-    let pending_boards = db.list_pinboards_modified_since(last_push_ms)?;
-    let pending_clips = db.list_clips_modified_since(last_push_ms)?;
 
     let mut downloaded = 0u64;
     let mut uploaded = 0u64;
     let mut deleted = 0u64;
     let mut local_mutated = false;
 
+    let mut seen_remote_keys: HashSet<String> = HashSet::new();
     let mut remote_board_ts: HashMap<String, i64> = HashMap::new();
     let mut remote_clip_ts_by_id: HashMap<String, i64> = HashMap::new();
     let mut remote_clip_ts_by_hash: HashMap<String, i64> = HashMap::new();
@@ -140,6 +156,7 @@ pub fn run_sync_cycle(
         if !obj.key.ends_with(".json") {
             continue;
         }
+        seen_remote_keys.insert(obj.key.clone());
         let marker = format!("{}|{}", obj.last_modified, obj.etag);
         if let Some(cached) = remote_cache.get(&obj.key)
             && cached.marker == marker
@@ -153,7 +170,9 @@ pub fn run_sync_cycle(
             continue;
         };
         let plain = decode_payload(&raw, pass_str)?;
-        let board: Pinboard = serde_json::from_slice(&plain)?;
+        let Ok(board) = serde_json::from_slice::<Pinboard>(&plain) else {
+            continue;
+        };
         let eff_ts = board.updated_at.max(board.created_at);
         remote_board_ts.insert(board.id.clone(), eff_ts);
         remote_cache.insert(
@@ -161,9 +180,14 @@ pub fn run_sync_cycle(
             CachedRemoteObject {
                 marker,
                 updated_at: eff_ts,
+                content_hash: None,
             },
         );
-        if db.apply_remote_pinboard(&board)? {
+        let applied = {
+            let mut db = db_mutex.lock().map_err(|_| CoreError::LockPoisoned)?;
+            db.apply_remote_pinboard(&board)?
+        };
+        if applied {
             local_mutated = true;
             if board.deleted_at.is_some() {
                 deleted += 1;
@@ -179,6 +203,7 @@ pub fn run_sync_cycle(
         if !obj.key.ends_with(".json") {
             continue;
         }
+        seen_remote_keys.insert(obj.key.clone());
         let marker = format!("{}|{}", obj.last_modified, obj.etag);
         if let Some(cached) = remote_cache.get(&obj.key)
             && cached.marker == marker
@@ -186,13 +211,18 @@ pub fn run_sync_cycle(
             if let Some(id) = extract_id_from_key(&obj.key, &items_prefix) {
                 remote_clip_ts_by_id.insert(id, cached.updated_at);
             }
+            if let Some(ref hash) = cached.content_hash {
+                remote_clip_ts_by_hash.insert(hash.clone(), cached.updated_at);
+            }
             continue;
         }
         let Some(raw) = client.get_object(&obj.key)? else {
             continue;
         };
         let plain = decode_payload(&raw, pass_str)?;
-        let mut clip: ClipItem = serde_json::from_slice(&plain)?;
+        let Ok(mut clip) = serde_json::from_slice::<ClipItem>(&plain) else {
+            continue;
+        };
 
         if let Some(ref icon) = clip.source_app_icon
             && !media.exists(icon)
@@ -200,6 +230,7 @@ pub fn run_sync_cycle(
             clip.source_app_icon = None;
         }
 
+        let mut downloaded_blob_hash: Option<String> = None;
         if clip.deleted_at.is_none() && clip.item_type == ClipType::Image {
             let needs_blob = clip.blob_path.as_deref().is_none_or(|p| !media.exists(p));
             if needs_blob {
@@ -207,12 +238,16 @@ pub fn run_sync_cycle(
                     let blob_key = format!("{prefix}blobs/{}.bin", clip.content_hash);
                     if let Some(blob_raw) = client.get_object(&blob_key)? {
                         let blob_bytes = decode_payload(&blob_raw, pass_str)?;
-                        if let Ok(saved) =
-                            media.save_image_and_thumb(&blob_bytes, &clip.content_hash)
-                        {
-                            clip.blob_path = Some(saved.blob_rel_path);
-                            clip.thumb_path = Some(saved.thumb_rel_path);
-                            let _ = db.mark_blob_uploaded(&clip.content_hash);
+                        match media.save_image_and_thumb(&blob_bytes, &clip.content_hash) {
+                            Ok(saved) => {
+                                clip.blob_path = Some(saved.blob_rel_path);
+                                clip.thumb_path = Some(saved.thumb_rel_path);
+                                downloaded_blob_hash = Some(clip.content_hash.clone());
+                            }
+                            Err(_) => {
+                                clip.blob_path = None;
+                                clip.thumb_path = None;
+                            }
                         }
                     } else {
                         clip.blob_path = None;
@@ -232,10 +267,17 @@ pub fn run_sync_cycle(
             CachedRemoteObject {
                 marker,
                 updated_at: clip.updated_at,
+                content_hash: Some(clip.content_hash.clone()),
             },
         );
 
-        let (changed, was_deleted) = db.apply_remote_clip(&clip)?;
+        let (changed, was_deleted) = {
+            let mut db = db_mutex.lock().map_err(|_| CoreError::LockPoisoned)?;
+            if let Some(ref hash) = downloaded_blob_hash {
+                let _ = db.mark_blob_uploaded(hash);
+            }
+            db.apply_remote_clip(&clip)?
+        };
         if changed {
             local_mutated = true;
             if was_deleted {
@@ -276,21 +318,36 @@ pub fn run_sync_cycle(
             continue;
         }
 
-        if clip.deleted_at.is_none()
-            && clip.item_type == ClipType::Image
-            && config.sync_images
-            && !db.is_blob_uploaded(&clip.content_hash)?
-            && let Some(ref blob_path) = clip.blob_path
-            && let Ok(blob_bytes) = media.read_bytes(blob_path)
-            && (max_blob_bytes == 0 || (blob_bytes.len() as u64) <= max_blob_bytes)
-        {
-            let blob_key = format!("{prefix}blobs/{}.bin", clip.content_hash);
-            if !client.head_object(&blob_key)? {
-                let (encoded, _) =
-                    encode_payload(&blob_bytes, config.encryption_enabled, pass_str)?;
-                client.put_object(&blob_key, &encoded, "application/octet-stream")?;
+        if clip.deleted_at.is_none() && clip.item_type == ClipType::Image {
+            if !config.sync_images {
+                continue;
             }
-            db.mark_blob_uploaded(&clip.content_hash)?;
+            let Some(ref blob_path) = clip.blob_path else {
+                continue;
+            };
+            let Ok(blob_bytes) = media.read_bytes(blob_path) else {
+                continue;
+            };
+            if max_blob_bytes > 0 && (blob_bytes.len() as u64) > max_blob_bytes {
+                continue;
+            }
+            let already_uploaded = {
+                let db = db_mutex.lock().map_err(|_| CoreError::LockPoisoned)?;
+                db.is_blob_uploaded(&clip.content_hash)?
+            };
+            if !already_uploaded {
+                let blob_key = format!("{prefix}blobs/{}.bin", clip.content_hash);
+                // When encryption is enabled, always overwrite so previously unencrypted
+                // blobs are re-uploaded encrypted after `clear_uploaded_blobs`.
+                let must_put = config.encryption_enabled || !client.head_object(&blob_key)?;
+                if must_put {
+                    let (encoded, _) =
+                        encode_payload(&blob_bytes, config.encryption_enabled, pass_str)?;
+                    client.put_object(&blob_key, &encoded, "application/octet-stream")?;
+                }
+                let mut db = db_mutex.lock().map_err(|_| CoreError::LockPoisoned)?;
+                db.mark_blob_uploaded(&clip.content_hash)?;
+            }
         }
 
         let key = format!("{prefix}items/{}.json", clip.id);
@@ -301,19 +358,10 @@ pub fn run_sync_cycle(
         max_pushed_ts = max_pushed_ts.max(clip.updated_at + 1);
     }
 
-    // 5. Persist watermarks & cleanup orphans on deletion.
-    db.set_sync_meta(
-        "remote_object_cache",
-        &serde_json::to_string(&remote_cache)?,
-    )?;
-    if max_pushed_ts > last_push_ms {
-        db.set_sync_meta("last_push_ms", &max_pushed_ts.to_string())?;
-    }
-    if deleted > 0 {
-        let referenced = db.referenced_media_paths()?;
-        let _ = media.cleanup_orphans(&referenced);
-    }
+    // Prune stale keys removed from remote bucket so cache remains bounded.
+    remote_cache.retain(|k, _| seen_remote_keys.contains(k));
 
+    // 5. Persist watermarks & cleanup orphans on deletion.
     let status = SyncStatus {
         state: "success".to_owned(),
         last_synced_at: Some(now_ms()),
@@ -322,8 +370,27 @@ pub fn run_sync_cycle(
         deleted_count: deleted,
         last_error: None,
     };
-    db.save_sync_status(&status)?;
-    Ok((status, local_mutated))
+    let referenced_for_gc = {
+        let mut db = db_mutex.lock().map_err(|_| CoreError::LockPoisoned)?;
+        db.set_sync_meta(
+            "remote_object_cache",
+            &serde_json::to_string(&remote_cache)?,
+        )?;
+        if max_pushed_ts > last_push_ms {
+            db.set_sync_meta("last_push_ms", &max_pushed_ts.to_string())?;
+        }
+        db.save_sync_status(&status)?;
+        if deleted > 0 {
+            Some(db.referenced_media_paths()?)
+        } else {
+            None
+        }
+    };
+    if let Some(referenced) = referenced_for_gc {
+        let _ = media.cleanup_orphans(&referenced);
+    }
+
+    Ok((status, local_mutated, deleted > 0))
 }
 
 fn encode_payload(

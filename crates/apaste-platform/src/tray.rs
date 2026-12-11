@@ -7,6 +7,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayAction {
     ToggleDrawer { tray_bounds: Option<ScreenRect> },
+    ToggleMonitoring,
     TogglePasteStack,
     SyncNow,
     OpenSettings,
@@ -19,6 +20,8 @@ pub enum TrayAction {
 pub struct TrayLabels {
     pub tooltip: String,
     pub show_window: String,
+    pub pause_monitoring: String,
+    pub resume_monitoring: String,
     pub paste_stack: String,
     pub sync_now: String,
     pub settings: String,
@@ -29,9 +32,13 @@ pub struct TrayLabels {
 /// System tray handle wrapping `tray-icon` + `muda`.
 pub struct TrayController {
     tray: TrayIcon,
+    monitoring_item: MenuItem,
+    pause_label: String,
+    resume_label: String,
     paste_stack_item: CheckMenuItem,
     sync_now_item: MenuItem,
     id_show: MenuId,
+    id_monitoring: MenuId,
     id_stack: MenuId,
     id_sync: MenuId,
     id_settings: MenuId,
@@ -45,10 +52,17 @@ impl TrayController {
         labels: &TrayLabels,
         paste_stack_enabled: bool,
         sync_enabled: bool,
+        monitoring_paused: bool,
     ) -> Result<Self> {
         let icon = load_tray_icon(icon_png_bytes)?;
 
         let show_item = MenuItem::new(&labels.show_window, true, None);
+        let monitoring_label = if monitoring_paused {
+            &labels.resume_monitoring
+        } else {
+            &labels.pause_monitoring
+        };
+        let monitoring_item = MenuItem::new(monitoring_label, true, None);
         let paste_stack_item =
             CheckMenuItem::new(&labels.paste_stack, true, paste_stack_enabled, None);
         let sync_now_item = MenuItem::new(&labels.sync_now, sync_enabled, None);
@@ -57,6 +71,7 @@ impl TrayController {
         let quit_item = MenuItem::new(&labels.quit, true, None);
 
         let id_show = show_item.id().clone();
+        let id_monitoring = monitoring_item.id().clone();
         let id_stack = paste_stack_item.id().clone();
         let id_sync = sync_now_item.id().clone();
         let id_settings = settings_item.id().clone();
@@ -66,12 +81,12 @@ impl TrayController {
         let menu = Menu::new();
         menu.append(&show_item)
             .map_err(|e| PlatformError::Tray(e.to_string()))?;
+        menu.append(&monitoring_item)
+            .map_err(|e| PlatformError::Tray(e.to_string()))?;
         menu.append(&paste_stack_item)
             .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        if sync_enabled {
-            menu.append(&sync_now_item)
-                .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        }
+        menu.append(&sync_now_item)
+            .map_err(|e| PlatformError::Tray(e.to_string()))?;
         menu.append(&settings_item)
             .map_err(|e| PlatformError::Tray(e.to_string()))?;
         menu.append(&updates_item)
@@ -91,15 +106,27 @@ impl TrayController {
 
         Ok(Self {
             tray,
+            monitoring_item,
+            pause_label: labels.pause_monitoring.clone(),
+            resume_label: labels.resume_monitoring.clone(),
             paste_stack_item,
             sync_now_item,
             id_show,
+            id_monitoring,
             id_stack,
             id_sync,
             id_settings,
             id_updates,
             id_quit,
         })
+    }
+
+    pub fn set_monitoring_paused(&self, paused: bool) {
+        self.monitoring_item.set_text(if paused {
+            &self.resume_label
+        } else {
+            &self.pause_label
+        });
     }
 
     pub fn set_paste_stack_checked(&self, checked: bool) {
@@ -141,6 +168,8 @@ impl TrayController {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.id_show {
                 actions.push(TrayAction::ToggleDrawer { tray_bounds: None });
+            } else if ev.id == self.id_monitoring {
+                actions.push(TrayAction::ToggleMonitoring);
             } else if ev.id == self.id_stack {
                 actions.push(TrayAction::TogglePasteStack);
             } else if ev.id == self.id_sync {

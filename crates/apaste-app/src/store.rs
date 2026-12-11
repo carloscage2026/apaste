@@ -84,12 +84,15 @@ pub struct AppStore {
 
     // Clipboard & Pinboard state
     clips: Vec<ClipItem>,
+    total_clips: usize,
+    loaded_limit: usize,
     pinboards: Vec<Pinboard>,
     active_pinboard_id: String,
     selected_type: String,
     search_query: String,
     selected_index: usize,
     scroll_to_latest_seq: u64,
+    monitoring_paused: bool,
 
     // Inline rename & modals
     editing_clip_id: Option<String>,
@@ -126,6 +129,8 @@ pub struct AppStore {
     error_message: Option<String>,
     captured_target_hint: Option<String>,
     last_revision: u64,
+    last_capture_count: u64,
+    capture_sync_seq: u64,
     last_external_dismiss: Option<Instant>,
     drawer_open: bool,
 }
@@ -143,11 +148,15 @@ impl AppStore {
         let sync_status = engine.get_sync_status().unwrap_or_default();
         let permission_status = platform.permission_status();
         let last_revision = engine.revision();
+        let last_capture_count = engine.capture_count();
+        let monitoring_paused = engine.is_monitoring_paused();
 
         Self {
             engine,
             platform,
             hotkeys: HotkeyController::new(),
+            total_clips: query_res.total as usize,
+            loaded_limit: 100,
             clips: query_res.items,
             pinboards,
             active_pinboard_id: "all".to_owned(),
@@ -155,6 +164,7 @@ impl AppStore {
             search_query: String::new(),
             selected_index: 0,
             scroll_to_latest_seq: 0,
+            monitoring_paused,
             editing_clip_id: None,
             preview_clip_id: None,
             pinboard_dialog: None,
@@ -181,6 +191,8 @@ impl AppStore {
             error_message: None,
             captured_target_hint: None,
             last_revision,
+            last_capture_count,
+            capture_sync_seq: 0,
             last_external_dismiss: None,
             drawer_open: false,
         }
@@ -198,6 +210,23 @@ impl AppStore {
 
     pub fn clips(&self) -> &[ClipItem] {
         &self.clips
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub fn total_clips(&self) -> usize {
+        self.total_clips
+    }
+
+    pub fn has_more_clips(&self) -> bool {
+        self.clips.len() < self.total_clips && self.loaded_limit < 1000
+    }
+
+    pub fn is_monitoring_paused(&self) -> bool {
+        self.monitoring_paused
+    }
+
+    pub fn captured_target_hint(&self) -> Option<String> {
+        self.captured_target_hint.clone()
     }
 
     pub fn pinboards(&self) -> &[Pinboard] {
@@ -409,12 +438,57 @@ impl AppStore {
 
     // --- Sync Revision & Data Refresh ---
 
+    pub fn toggle_monitoring_paused(&mut self, cx: &mut Context<Self>) {
+        let next = !self.monitoring_paused;
+        self.monitoring_paused = next;
+        self.engine.set_monitoring_paused(next);
+        let msg = if next {
+            t!("tray.pauseMonitoring").into_owned()
+        } else {
+            t!("tray.resumeMonitoring").into_owned()
+        };
+        self.set_status(msg, cx);
+    }
+
     pub fn sync_if_revision_changed(&mut self, cx: &mut Context<Self>) {
         let rev = self.engine.revision();
+        let cap = self.engine.capture_count();
+        let captured_new = cap != self.last_capture_count;
+        if captured_new {
+            self.last_capture_count = cap;
+            if self.s3_config.enabled && self.s3_config.sync_on_capture {
+                self.schedule_sync_on_capture(cx);
+            }
+        }
         if rev != self.last_revision {
             self.last_revision = rev;
             self.refresh_all(cx);
         }
+    }
+
+    fn schedule_sync_on_capture(&mut self, cx: &mut Context<Self>) {
+        self.capture_sync_seq = self.capture_sync_seq.wrapping_add(1);
+        let seq = self.capture_sync_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |store, cx| {
+                if store.capture_sync_seq == seq
+                    && store.s3_config.enabled
+                    && store.s3_config.sync_on_capture
+                {
+                    store.trigger_sync_now(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_more_clips(&mut self, cx: &mut Context<Self>) {
+        if !self.has_more_clips() {
+            return;
+        }
+        self.loaded_limit = (self.loaded_limit + 100).min(1000);
+        self.refresh_all(cx);
     }
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -435,6 +509,7 @@ impl AppStore {
 
             let _ = this.update(cx, |store, cx| match res {
                 Ok((query, boards, stack, rev)) => {
+                    store.total_clips = query.total as usize;
                     store.clips = query.items;
                     store.pinboards = boards;
                     store.paste_stack = stack;
@@ -458,7 +533,7 @@ impl AppStore {
             item_type: (self.selected_type != "all").then(|| self.selected_type.clone()),
             pinboard_id: (self.active_pinboard_id != "all")
                 .then(|| self.active_pinboard_id.clone()),
-            limit: Some(100),
+            limit: Some(self.loaded_limit.clamp(100, 1000) as u32),
             offset: Some(0),
         }
     }
@@ -470,6 +545,7 @@ impl AppStore {
             return;
         }
         self.search_query = query;
+        self.loaded_limit = 100;
         self.selected_index = 0;
         self.scroll_to_latest_seq = self.scroll_to_latest_seq.wrapping_add(1);
         self.refresh_all(cx);
@@ -481,6 +557,7 @@ impl AppStore {
             return;
         }
         self.selected_type = item_type;
+        self.loaded_limit = 100;
         self.selected_index = 0;
         self.scroll_to_latest_seq = self.scroll_to_latest_seq.wrapping_add(1);
         self.refresh_all(cx);
@@ -492,10 +569,28 @@ impl AppStore {
             return;
         }
         self.active_pinboard_id = pinboard_id;
+        self.loaded_limit = 100;
         self.selected_index = 0;
         self.scroll_to_latest_seq = self.scroll_to_latest_seq.wrapping_add(1);
         self.refresh_all(cx);
         cx.notify();
+    }
+
+    pub fn cycle_pinboard(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let mut ids = Vec::with_capacity(self.pinboards.len() + 1);
+        ids.push("all".to_owned());
+        for b in &self.pinboards {
+            ids.push(b.id.clone());
+        }
+        if ids.len() <= 1 {
+            return;
+        }
+        let cur = ids
+            .iter()
+            .position(|id| id == &self.active_pinboard_id)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(ids.len() as isize) as usize;
+        self.set_active_pinboard(ids[next].clone(), cx);
     }
 
     pub fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -504,7 +599,30 @@ impl AppStore {
         } else {
             self.selected_index = idx.min(self.clips.len() - 1);
         }
+        if self.selected_index + 15 >= self.clips.len() && self.has_more_clips() {
+            self.load_more_clips(cx);
+        }
         cx.notify();
+    }
+
+    pub fn select_first(&mut self, cx: &mut Context<Self>) {
+        if !self.clips.is_empty() && self.selected_index != 0 {
+            self.selected_index = 0;
+            cx.notify();
+        }
+    }
+
+    pub fn select_last(&mut self, cx: &mut Context<Self>) {
+        if !self.clips.is_empty() {
+            let last = self.clips.len() - 1;
+            if self.selected_index != last {
+                self.selected_index = last;
+                cx.notify();
+            }
+            if self.has_more_clips() {
+                self.load_more_clips(cx);
+            }
+        }
     }
 
     pub fn select_prev(&mut self, cx: &mut Context<Self>) {
@@ -517,6 +635,9 @@ impl AppStore {
     pub fn select_next(&mut self, cx: &mut Context<Self>) {
         if self.selected_index + 1 < self.clips.len() {
             self.selected_index += 1;
+            if self.selected_index + 15 >= self.clips.len() && self.has_more_clips() {
+                self.load_more_clips(cx);
+            }
             cx.notify();
         }
     }
@@ -639,17 +760,17 @@ impl AppStore {
         .detach();
     }
 
-    pub fn paste_clip(
+    pub fn paste_clip_with_target(
         &mut self,
         clip_id: String,
         plain_text_override: Option<bool>,
+        target_hint: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let engine = Arc::clone(&self.engine);
         let platform = Arc::clone(&self.platform);
         let plain = plain_text_override.unwrap_or(self.settings.plain_text_default);
         let direct_paste = self.settings.direct_paste;
-        let target_hint = self.captured_target_hint.clone();
 
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -975,12 +1096,12 @@ impl AppStore {
         .detach();
     }
 
-    pub fn remove_from_paste_stack(&mut self, clip_id: String, cx: &mut Context<Self>) {
+    pub fn remove_from_paste_stack_at(&mut self, index: usize, cx: &mut Context<Self>) {
         let engine = Arc::clone(&self.engine);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { engine.remove_paste_stack_item(&clip_id) })
+                .spawn(async move { engine.remove_paste_stack_at(index) })
                 .await;
             let _ = this.update(cx, |store, cx| match res {
                 Ok(state) => {
@@ -1093,8 +1214,11 @@ impl AppStore {
         self.settings = normalized.clone();
         apply_theme_preference(normalized.theme_pref(), None, cx);
 
-        if prev_launch != normalized.launch_at_login {
-            let _ = apaste_platform::autostart::set_launch_at_login(normalized.launch_at_login);
+        if prev_launch != normalized.launch_at_login
+            && let Err(err) =
+                apaste_platform::autostart::set_launch_at_login(normalized.launch_at_login)
+        {
+            self.set_error(err.to_string(), cx);
         }
         if !prev_auto_update && normalized.auto_update {
             // Switching it on should not wait hours for the next scheduled check.
@@ -1121,6 +1245,9 @@ impl AppStore {
     }
 
     pub fn set_recording_shortcut(&mut self, recording: bool, cx: &mut Context<Self>) {
+        if !recording {
+            self.platform.stop_shortcut_capture();
+        }
         if self.recording_shortcut == recording {
             return;
         }

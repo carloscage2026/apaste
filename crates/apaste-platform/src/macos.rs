@@ -31,6 +31,7 @@ const FILE_URL_TYPE: &str = "public.file-url";
 
 pub struct MacosPlatform {
     last_written_change_count: Arc<AtomicIsize>,
+    writing_self: Arc<AtomicBool>,
     watcher_stop: Arc<AtomicBool>,
 }
 
@@ -38,6 +39,7 @@ impl MacosPlatform {
     pub fn new() -> Self {
         Self {
             last_written_change_count: Arc::new(AtomicIsize::new(-1)),
+            writing_self: Arc::new(AtomicBool::new(false)),
             watcher_stop: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -95,7 +97,7 @@ impl MacosPlatform {
         }
     }
 
-    pub fn activate_drawer_window(&self, _title_hint: &str) {}
+    pub fn activate_drawer_window(&self, _hwnd_hint: Option<isize>, _title_hint: &str) {}
 
     pub fn start_clipboard_watcher(
         &self,
@@ -105,12 +107,17 @@ impl MacosPlatform {
         self.watcher_stop.store(false, Ordering::Release);
         let stop = Arc::clone(&self.watcher_stop);
         let last_written = Arc::clone(&self.last_written_change_count);
+        let writing_self = Arc::clone(&self.writing_self);
 
         std::thread::Builder::new()
             .name("apaste-macos-clipboard".to_owned())
             .spawn(move || {
                 let mut last_count = current_change_count();
                 while !stop.load(Ordering::Acquire) {
+                    if writing_self.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     let count = current_change_count();
                     if count != last_count {
                         last_count = count;
@@ -132,61 +139,75 @@ impl MacosPlatform {
     }
 
     pub fn write_clipboard(&self, payload: &PastePayload) -> Result<()> {
-        let new_count = autoreleasepool(|_| -> Result<isize> {
+        self.writing_self.store(true, Ordering::Release);
+        let res = autoreleasepool(|_| -> Result<isize> {
             let pb = NSPasteboard::generalPasteboard();
             pb.clearContents();
-            match payload {
+            let ok = match payload {
                 PastePayload::Text(text) => {
                     let ns = NSString::from_str(text);
-                    unsafe {
-                        pb.setString_forType(&ns, NSPasteboardTypeString);
-                    }
+                    unsafe { pb.setString_forType(&ns, NSPasteboardTypeString) }
                 }
                 PastePayload::RichText { plain, html } => {
                     let item = NSPasteboardItem::new();
                     let ns_plain = NSString::from_str(plain);
                     let ns_html = NSString::from_str(html);
                     unsafe {
-                        item.setString_forType(&ns_plain, NSPasteboardTypeString);
-                        item.setString_forType(&ns_html, NSPasteboardTypeHTML);
-                    }
-                    let arr = NSArray::from_retained_slice(&[item]);
-                    let objs = arr.into_super().into_super();
-                    let _ = objs;
-                    // Write directly via NSPasteboard for broad compatibility
-                    unsafe {
-                        pb.setString_forType(&ns_html, NSPasteboardTypeHTML);
-                        pb.setString_forType(&ns_plain, NSPasteboardTypeString);
+                        let a = item.setString_forType(&ns_plain, NSPasteboardTypeString);
+                        let b = item.setString_forType(&ns_html, NSPasteboardTypeHTML);
+                        if a || b {
+                            let arr = NSArray::from_retained_slice(&[item]);
+                            let objs = objc2::rc::Retained::cast_unchecked(arr);
+                            pb.writeObjects(&objs)
+                        } else {
+                            false
+                        }
                     }
                 }
                 PastePayload::ImagePng(png) => {
                     let data = NSData::with_bytes(png);
-                    unsafe {
-                        pb.setData_forType(Some(&data), NSPasteboardTypePNG);
-                    }
+                    unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) }
                 }
                 PastePayload::Files(paths) => {
-                    let urls: Vec<_> = paths
+                    let items: Vec<_> = paths
                         .iter()
-                        .map(|p| {
+                        .filter_map(|p| {
                             let ns = NSString::from_str(p);
-                            NSURL::fileURLWithPath(&ns)
+                            let url = NSURL::fileURLWithPath(&ns);
+                            let url_str = url.absoluteString()?;
+                            let item = NSPasteboardItem::new();
+                            let file_type = NSString::from_str(FILE_URL_TYPE);
+                            item.setString_forType(&url_str, &file_type).then_some(item)
                         })
                         .collect();
-                    if let Some(first) = urls.first() {
-                        let url_str = first.absoluteString();
-                        if let Some(s) = url_str {
-                            let file_type = NSString::from_str(FILE_URL_TYPE);
-                            pb.setString_forType(&s, &file_type);
+                    if items.is_empty() {
+                        false
+                    } else {
+                        let arr = NSArray::from_retained_slice(&items);
+                        unsafe {
+                            let objs = objc2::rc::Retained::cast_unchecked(arr);
+                            pb.writeObjects(&objs)
                         }
                     }
                 }
+            };
+            let count = pb.changeCount();
+            if !ok {
+                return Err(PlatformError::Clipboard(
+                    "NSPasteboard write failed".to_owned(),
+                ));
             }
-            Ok(pb.changeCount())
-        })?;
-        self.last_written_change_count
-            .store(new_count, Ordering::Release);
-        Ok(())
+            Ok(count)
+        });
+        if let Ok(new_count) = res {
+            self.last_written_change_count
+                .store(new_count, Ordering::Release);
+        } else {
+            self.last_written_change_count
+                .store(current_change_count(), Ordering::Release);
+        }
+        self.writing_self.store(false, Ordering::Release);
+        res.map(|_| ())
     }
 
     pub fn trigger_paste(&self, target_hint: Option<&str>) -> PasteOutcome {
@@ -260,18 +281,20 @@ fn read_macos_pasteboard(media: Option<&MediaStore>) -> Option<ClipboardSnapshot
 
         let source_app = read_frontmost_app(media);
 
-        // 1. File URLs
+        // 1. File URLs (resolve Finder `file:///.file/id=...` reference URLs via `filePathURL`)
         let mut file_paths = Vec::new();
         if let Some(items) = pb.pasteboardItems() {
             let file_type = NSString::from_str(FILE_URL_TYPE);
             for item in items.iter() {
                 if let Some(url_str) = item.stringForType(&file_type)
                     && let Some(url) = NSURL::URLWithString(&url_str)
-                    && let Some(path) = url.path()
                 {
-                    let p = path.to_string();
-                    if !p.is_empty() {
-                        file_paths.push(p);
+                    let resolved = url.filePathURL().unwrap_or(url);
+                    if let Some(path) = resolved.path() {
+                        let p = path.to_string();
+                        if !p.is_empty() {
+                            file_paths.push(p);
+                        }
                     }
                 }
             }

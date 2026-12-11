@@ -157,7 +157,7 @@ pub fn classify_text_and_html(
     html: Option<&str>,
 ) -> Option<ClassifiedText> {
     let derived_plain = match plain_text {
-        Some(t) if !t.is_empty() => t.to_owned(),
+        Some(t) if !t.trim().is_empty() => t.to_owned(),
         _ => html.map(strip_html_tags).unwrap_or_default(),
     };
 
@@ -276,6 +276,7 @@ pub fn classify_text_and_html(
 pub fn strip_html_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut chars = html.chars().peekable();
+    let mut skip_tag: Option<&'static str> = None;
     while let Some(ch) = chars.next() {
         if ch == '<' {
             let mut tag = String::new();
@@ -287,6 +288,20 @@ pub fn strip_html_tags(html: &str) -> String {
             }
             let lower = tag.trim().to_ascii_lowercase();
             let tag_name = lower.split_whitespace().next().unwrap_or("");
+            if let Some(active_skip) = skip_tag {
+                if tag_name == active_skip {
+                    skip_tag = None;
+                }
+                continue;
+            }
+            if tag_name == "style" {
+                skip_tag = Some("/style");
+                continue;
+            }
+            if tag_name == "script" {
+                skip_tag = Some("/script");
+                continue;
+            }
             if matches!(
                 tag_name,
                 "br" | "br/" | "/p" | "/div" | "/li" | "/tr" | "/h1" | "/h2" | "/h3"
@@ -294,16 +309,16 @@ pub fn strip_html_tags(html: &str) -> String {
             {
                 out.push('\n');
             }
-        } else {
+        } else if skip_tag.is_none() {
             out.push(ch);
         }
     }
     out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&amp;", "&")
         .trim()
         .to_owned()
 }
@@ -452,9 +467,16 @@ fn parse_hsl_fn(inner: &str) -> Option<String> {
         .unwrap_or(channels[0])
         .trim();
     let h: f64 = h_raw.parse().ok()?;
+    if !h.is_finite() {
+        return None;
+    }
     let s_pct: f64 = channels[1].strip_suffix('%')?.trim().parse().ok()?;
     let l_pct: f64 = channels[2].strip_suffix('%')?.trim().parse().ok()?;
-    if !(0.0..=100.0).contains(&s_pct) || !(0.0..=100.0).contains(&l_pct) {
+    if !s_pct.is_finite()
+        || !l_pct.is_finite()
+        || !(0.0..=100.0).contains(&s_pct)
+        || !(0.0..=100.0).contains(&l_pct)
+    {
         return None;
     }
     let h = h.rem_euclid(360.0);

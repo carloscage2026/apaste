@@ -28,10 +28,30 @@ const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalon
 fn main() {
     #[cfg(target_os = "windows")]
     {
+        use std::path::PathBuf;
+
+        let manifest_dir =
+            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned()));
+        let icon_path = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join("assets").join("icon.ico"))
+            .unwrap_or_else(|| manifest_dir.join("../../assets/icon.ico"));
+
+        println!("cargo:rerun-if-changed={}", icon_path.display());
+        if !icon_path.is_file() {
+            eprintln!("missing Windows application icon: {}", icon_path.display());
+            std::process::exit(1);
+        }
+
         let mut res = winresource::WindowsResource::new();
         res.set("ProductName", "aPaste");
         res.set("FileDescription", "aPaste Clipboard Manager");
         res.set_manifest(WINDOWS_MANIFEST);
+        if let Some(icon_str) = icon_path.to_str() {
+            // Resource ID 1 matches `gpui-fast-windows` (`LoadImageW(..., PCWSTR(1), ...)`).
+            res.set_icon(icon_str);
+        }
         if let Err(err) = res.compile() {
             // A missing manifest produces an exe that cannot start, so fail the build loudly.
             eprintln!("failed to embed Windows resources/manifest: {err}");

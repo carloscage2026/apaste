@@ -9,10 +9,13 @@ use apaste_core::sync::S3SecretUpdate;
 use apaste_platform::hotkey::{
     HotkeySpec, format_shortcut_display, is_function_key, is_reserved_shortcut,
 };
+use apaste_platform::keycodes::{CapturedKeyEvent, is_modifier_code, w3c_code_to_key_name};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecorderTarget {
@@ -58,6 +61,8 @@ pub struct SettingsView {
     // Shortcut recorder state
     active_recorder: Option<RecorderTarget>,
     recorder_error: Option<String>,
+    native_capture_active: bool,
+    capture_gen: u64,
 
     // Privacy inputs
     retention_input: Entity<InputState>,
@@ -160,12 +165,19 @@ impl SettingsView {
         });
 
         let sub = cx.observe(&store, |_, _, cx| cx.notify());
+        let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.active_recorder.is_some() {
+                this.stop_recording(cx);
+            }
+        });
 
         Self {
             store,
             focus_handle,
             active_recorder: None,
             recorder_error: None,
+            native_capture_active: false,
+            capture_gen: 0,
             retention_input,
             max_items_input,
             ignored_id_input,
@@ -184,7 +196,7 @@ impl SettingsView {
             s3_secret_input,
             s3_max_blob_input,
             s3_passphrase_input,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, act_sub],
         }
     }
 
@@ -194,19 +206,78 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.store.read(cx).platform().stop_shortcut_capture();
         self.active_recorder = Some(target);
         self.recorder_error = None;
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        let generation = self.capture_gen;
         self.store
             .update(cx, |s, cx| s.set_recording_shortcut(true, cx));
+
+        let platform = self.store.read(cx).platform().clone();
+        let started = platform.start_shortcut_capture().unwrap_or(false);
+        self.native_capture_active = started;
+
+        if started {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                    let events = platform.drain_captured_keys();
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            if view.active_recorder.is_none() || view.capture_gen != generation {
+                                return false;
+                            }
+                            for ev in events {
+                                view.handle_captured_key(ev, cx);
+                                if view.active_recorder.is_none() {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
         self.active_recorder = None;
+        self.native_capture_active = false;
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        self.store.read(cx).platform().stop_shortcut_capture();
         self.store
             .update(cx, |s, cx| s.set_recording_shortcut(false, cx));
         cx.notify();
+    }
+
+    fn handle_captured_key(&mut self, event: CapturedKeyEvent, cx: &mut Context<Self>) {
+        if !event.is_down || is_modifier_code(&event.code) {
+            return;
+        }
+        let Some(key) = w3c_code_to_key_name(&event.code) else {
+            self.recorder_error = Some(t!("settings.shortcut.unsupported").into_owned());
+            cx.notify();
+            return;
+        };
+        self.apply_recorded_key(
+            &key,
+            event.modifiers.control,
+            event.modifiers.alt,
+            event.modifiers.shift,
+            event.modifiers.platform,
+            cx,
+        );
     }
 
     fn handle_key_down(
@@ -215,13 +286,28 @@ impl SettingsView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_recorder.is_none() || self.native_capture_active {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        self.apply_recorded_key(key, mods.control, mods.alt, mods.shift, mods.platform, cx);
+    }
+
+    fn apply_recorded_key(
+        &mut self,
+        key: &str,
+        control: bool,
+        alt: bool,
+        shift: bool,
+        platform: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = self.active_recorder else {
             return;
         };
 
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-        let has_mod = mods.control || mods.alt || mods.shift || mods.platform;
+        let has_mod = control || alt || shift || platform;
 
         if key == "escape" && !has_mod {
             self.recorder_error = None;
@@ -254,16 +340,16 @@ impl SettingsView {
         }
 
         let mut parts = Vec::new();
-        if mods.control {
+        if control {
             parts.push("Ctrl");
         }
-        if mods.alt {
+        if alt {
             parts.push("Alt");
         }
-        if mods.shift {
+        if shift {
             parts.push("Shift");
         }
-        if mods.platform {
+        if platform {
             parts.push(if cfg!(target_os = "macos") {
                 "Cmd"
             } else {
@@ -1568,7 +1654,8 @@ impl SettingsView {
     fn render_updates_tab(&self, colors: &ApasteColors, cx: &mut Context<Self>) -> Div {
         let settings = self.store.read(cx).settings().clone();
         let upd = self.store.read(cx).updater().clone();
-        let current_ver = env!("CARGO_PKG_VERSION");
+        let current_ver =
+            apaste_core::updater::effective_current_version(env!("CARGO_PKG_VERSION"));
 
         let channels = [
             (
@@ -1902,7 +1989,7 @@ impl Render for SettingsView {
                             .hover(|s| s.text_color(colors.foreground))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_recorder = None;
+                        this.stop_recording(cx);
                         this.store.update(cx, |s, cx| s.set_settings_tab(tab, cx));
                     }))
                     .child(label),
@@ -1972,9 +2059,9 @@ impl Render for SettingsView {
                 .id("settings-scroll-body")
                 .flex_1()
                 .w_full()
-                .overflow_y_scroll()
                 .p(px(20.))
-                .child(body_content),
+                .child(body_content)
+                .overflow_y_scrollbar(),
         )
     }
 }

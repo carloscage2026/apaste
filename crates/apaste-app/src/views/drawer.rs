@@ -8,6 +8,9 @@ use crate::ui::{BadgeKind, ButtonKind, action_button, badge_el, empty_state_el, 
 use apaste_core::classifier::path_basename;
 use apaste_core::model::{ClipItem, ClipType, Pinboard, now_ms};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::{
+    ScrollableElement as _, ScrollableMask, Scrollbar, ScrollbarHandle as _, ScrollbarMode,
+};
 use gpui_kit::component::{VirtualListScrollHandle, h_virtual_list};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,6 +22,10 @@ use std::time::{Duration, Instant};
 const CARD_WIDTH: f32 = 240.0;
 const CARD_HEIGHT: f32 = 212.0;
 const CARD_GAP: f32 = 12.0;
+/// Grace period after opening the drawer during which transient OS window-activation bounces
+/// (e.g., Windows Foreground Lock handoff or hotkey release) do not auto-dismiss the drawer.
+/// Explicit `Esc` presses and `WH_MOUSE_LL` outside clicks still close immediately.
+const ACTIVATION_GRACE: Duration = Duration::from_millis(220);
 
 #[derive(Clone)]
 struct ClipDragPayload {
@@ -79,6 +86,18 @@ pub struct DrawerCallbacks {
     pub on_close_drawer: CloseDrawerHandler,
 }
 
+#[derive(Clone)]
+enum ContextMenuTarget {
+    Clip(String),
+    Board(String),
+}
+
+#[derive(Clone)]
+struct ActiveContextMenu {
+    target: ContextMenuTarget,
+    position: Point<Pixels>,
+}
+
 /// Main bottom-docked clipboard drawer view (`full width × 340pt`).
 pub struct DrawerView {
     store: Entity<AppStore>,
@@ -92,8 +111,9 @@ pub struct DrawerView {
     scroll_handle: VirtualListScrollHandle,
     last_scroll_seq: u64,
     last_click: Option<(String, Instant)>,
-    context_clip_id: Option<String>,
-    context_board_id: Option<String>,
+    context_menu: Option<ActiveContextMenu>,
+    opened_at: Instant,
+    had_been_active: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -119,8 +139,22 @@ impl DrawerView {
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
 
+        // Close drawer when OS window activation moves away (Alt+Tab, Win key, elevated windows,
+        // macOS/Linux outside clicks), and ensure GPUI focus stays inside the drawer when active.
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.had_been_active = true;
+                this.ensure_drawer_focus(window, cx);
+            } else if this.had_been_active
+                && this.opened_at.elapsed() >= ACTIVATION_GRACE
+                && this.store.read(cx).is_drawer_open()
+            {
+                this.commit_active_rename_if_any(cx);
+                (this.callbacks.on_close_drawer)(true, window, cx);
+            }
+        }));
+
         let store_for_search = store.clone();
-        let cb_for_search = callbacks.clone();
         subs.push(cx.subscribe_in(
             &search_input,
             window,
@@ -136,8 +170,7 @@ impl DrawerView {
                         .map(|c| c.id.clone());
                     if let Some(id) = clip_id {
                         let plain = if *shift { Some(true) } else { None };
-                        store_for_search.update(cx, |s, cx| s.paste_clip(id, plain, cx));
-                        (cb_for_search.on_close_drawer)(false, window, cx);
+                        this.paste_and_close(id, plain, window, cx);
                     }
                 }
                 InputEvent::Focus => {
@@ -151,7 +184,7 @@ impl DrawerView {
         subs.push(cx.subscribe_in(
             &rename_input,
             window,
-            move |_this, input, event, _window, cx| {
+            move |this, input, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event
                     && let Some(clip_id) = store_for_rename
                         .read(cx)
@@ -160,6 +193,7 @@ impl DrawerView {
                 {
                     let text = input.read(cx).value().to_string();
                     store_for_rename.update(cx, |s, cx| s.commit_rename(clip_id, text, cx));
+                    window.focus(&this.focus_handle, cx);
                 }
             },
         ));
@@ -168,15 +202,16 @@ impl DrawerView {
         subs.push(cx.subscribe_in(
             &pinboard_name_input,
             window,
-            move |this, _input, event, _window, cx| {
+            move |this, _input, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.submit_pinboard_dialog(cx);
+                    this.submit_pinboard_dialog(window, cx);
                     let _ = &store_for_pb;
                 }
             },
         ));
 
         window.focus(&focus_handle, cx);
+        let had_been_active = window.is_window_active();
 
         Self {
             store,
@@ -190,10 +225,60 @@ impl DrawerView {
             scroll_handle: VirtualListScrollHandle::new(),
             last_scroll_seq: 0,
             last_click: None,
-            context_clip_id: None,
-            context_board_id: None,
+            context_menu: None,
+            opened_at: Instant::now(),
+            had_been_active,
             _subscriptions: subs,
         }
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll_handle.offset()
+    }
+
+    fn ensure_drawer_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        if store.is_editing_clip() || store.pinboard_dialog().is_some() {
+            return;
+        }
+        if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return;
+        }
+        if !self.focus_handle.contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// Close & synchronously hide the drawer FIRST, then write clipboard and Direct Paste into
+    /// the previously captured external target window.
+    fn paste_and_close(
+        &mut self,
+        clip_id: String,
+        plain_override: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let target_hint = self.store.read(cx).captured_target_hint();
+        (self.callbacks.on_close_drawer)(false, window, cx);
+        self.store.update(cx, |s, cx| {
+            s.paste_clip_with_target(clip_id, plain_override, target_hint, cx);
+        });
+    }
+
+    fn paste_stack_next_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let target_hint = self.store.read(cx).captured_target_hint();
+        (self.callbacks.on_close_drawer)(false, window, cx);
+        self.store.update(cx, |s, cx| {
+            s.paste_next_from_stack(target_hint, cx);
+        });
     }
 
     fn commit_active_rename_if_any(&self, cx: &mut Context<Self>) {
@@ -211,7 +296,7 @@ impl DrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.context_clip_id = None;
+        self.context_menu = None;
         self.rename_input.update(cx, |input, cx| {
             input.set_value(current_title, window, cx);
             input.focus(window, cx);
@@ -219,7 +304,7 @@ impl DrawerView {
         self.store.update(cx, |s, cx| s.start_rename(clip_id, cx));
     }
 
-    fn submit_pinboard_dialog(&mut self, cx: &mut Context<Self>) {
+    fn submit_pinboard_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.pinboard_name_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
             return;
@@ -230,10 +315,12 @@ impl DrawerView {
             Some(PinboardDialogMode::Create) => {
                 self.store
                     .update(cx, |s, cx| s.create_pinboard(name, color, cx));
+                window.focus(&self.focus_handle, cx);
             }
             Some(PinboardDialogMode::Edit { id, .. }) => {
                 self.store
                     .update(cx, |s, cx| s.update_pinboard(id, Some(name), color, cx));
+                window.focus(&self.focus_handle, cx);
             }
             None => {}
         }
@@ -242,6 +329,7 @@ impl DrawerView {
     fn sync_dialog_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.store.read(cx).pinboard_dialog().cloned();
         if mode != self.pinboard_dialog_synced {
+            let was_open = self.pinboard_dialog_synced.is_some();
             self.pinboard_dialog_synced = mode.clone();
             match mode {
                 Some(PinboardDialogMode::Create) => {
@@ -258,12 +346,18 @@ impl DrawerView {
                         input.focus(window, cx);
                     });
                 }
+                None if was_open => {
+                    window.focus(&self.focus_handle, cx);
+                }
                 None => {}
             }
         }
     }
 
-    fn handle_key_down(
+    /// Capture-phase handler for drawer-wide commands (`Escape`, `Cmd/Ctrl+F`, `Cmd/Ctrl+1..9`,
+    /// `Cmd/Ctrl+[`/`]`, `Cmd/Ctrl+,`, `Cmd/Ctrl+Shift+S`) so they always work regardless of
+    /// which child input or modal currently holds focus.
+    fn handle_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -277,11 +371,12 @@ impl DrawerView {
             mods.control
         };
 
-        // Escape priority chain
-        if key == "escape" {
-            if self.context_clip_id.is_some() || self.context_board_id.is_some() {
-                self.context_clip_id = None;
-                self.context_board_id = None;
+        // Escape priority chain (always runs in capture phase so Input components cannot swallow it)
+        if key == "escape" && !mods.control && !mods.alt && !mods.platform {
+            cx.stop_propagation();
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                self.ensure_drawer_focus(window, cx);
                 cx.notify();
                 return;
             }
@@ -292,6 +387,7 @@ impl DrawerView {
             }
             if self.store.read(cx).is_preview_open() {
                 self.store.update(cx, |s, cx| s.close_preview(cx));
+                window.focus(&self.focus_handle, cx);
                 return;
             }
             if self.store.read(cx).has_open_modal() {
@@ -299,6 +395,7 @@ impl DrawerView {
                     s.close_pinboard_dialog(cx);
                     s.close_delete_pinboard_dialog(cx);
                 });
+                window.focus(&self.focus_handle, cx);
                 return;
             }
             (self.callbacks.on_close_drawer)(false, window, cx);
@@ -306,33 +403,79 @@ impl DrawerView {
         }
 
         // Cmd/Ctrl+F focuses search input
-        if cmd_or_ctrl && key.eq_ignore_ascii_case("f") {
+        if cmd_or_ctrl && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("f") {
+            cx.stop_propagation();
             self.commit_active_rename_if_any(cx);
             self.search_input
                 .update(cx, |input, cx| input.focus(window, cx));
             return;
         }
 
+        // Cmd/Ctrl+, opens Settings
+        if cmd_or_ctrl && !mods.shift && !mods.alt && key == "," {
+            cx.stop_propagation();
+            (self.callbacks.on_open_settings)(None, window, cx);
+            return;
+        }
+
+        let blocking_input =
+            self.store.read(cx).is_editing_clip() || self.store.read(cx).has_open_modal();
+
+        // Cmd/Ctrl+[ and Cmd/Ctrl+] cycle pinboard tabs
+        if cmd_or_ctrl && !mods.shift && !mods.alt && !blocking_input {
+            if key == "[" {
+                cx.stop_propagation();
+                self.store.update(cx, |s, cx| s.cycle_pinboard(-1, cx));
+                return;
+            }
+            if key == "]" {
+                cx.stop_propagation();
+                self.store.update(cx, |s, cx| s.cycle_pinboard(1, cx));
+                return;
+            }
+        }
+
+        // Cmd/Ctrl+Shift+S toggles Paste Stack mode
+        if cmd_or_ctrl
+            && mods.shift
+            && !mods.alt
+            && !blocking_input
+            && key.eq_ignore_ascii_case("s")
+        {
+            cx.stop_propagation();
+            self.store.update(cx, |s, cx| s.toggle_paste_stack(cx));
+            return;
+        }
+
         // Cmd/Ctrl+1..9 quick paste
         if cmd_or_ctrl
-            && !self.store.read(cx).is_editing_clip()
+            && !mods.shift
+            && !mods.alt
+            && !blocking_input
             && key.len() == 1
             && let Ok(digit) = key.parse::<usize>()
             && (1..=9).contains(&digit)
         {
+            cx.stop_propagation();
             let idx = digit - 1;
             let clip_id = self.store.read(cx).clips().get(idx).map(|c| c.id.clone());
             if let Some(id) = clip_id {
-                self.store.update(cx, |s, cx| {
-                    s.select_index(idx, cx);
-                    s.paste_clip(id, None, cx);
-                });
-                (self.callbacks.on_close_drawer)(false, window, cx);
+                self.store.update(cx, |s, cx| s.select_index(idx, cx));
+                self.paste_and_close(id, None, window, cx);
             }
-            return;
         }
+    }
 
-        // Skip navigation shortcuts when typing in an input or modal is open
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        // Skip card navigation & type-to-search when typing in an input or modal is open
         if self.store.read(cx).is_editing_clip()
             || self.store.read(cx).has_open_modal()
             || self
@@ -357,11 +500,20 @@ impl DrawerView {
                 self.scroll_handle
                     .scroll_to_item(idx, ScrollStrategy::Center);
             }
+            "home" => {
+                self.store.update(cx, |s, cx| s.select_first(cx));
+                self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            "end" => {
+                self.store.update(cx, |s, cx| s.select_last(cx));
+                let idx = self.store.read(cx).selected_index();
+                self.scroll_handle
+                    .scroll_to_item(idx, ScrollStrategy::Bottom);
+            }
             "enter" => {
                 if let Some(id) = self.store.read(cx).selected_clip().map(|c| c.id.clone()) {
                     let plain = if mods.shift { Some(true) } else { None };
-                    self.store.update(cx, |s, cx| s.paste_clip(id, plain, cx));
-                    (self.callbacks.on_close_drawer)(false, window, cx);
+                    self.paste_and_close(id, plain, window, cx);
                 }
             }
             "space" => {
@@ -378,7 +530,27 @@ impl DrawerView {
                     self.store.update(cx, |s, cx| s.delete_clip(id, cx));
                 }
             }
-            _ => {}
+            _ => {
+                // Type-to-search: typing printable non-space characters immediately focuses the
+                // search input and starts filtering without requiring Ctrl+F first.
+                if !self.store.read(cx).is_preview_open()
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && let Some(ref ch) = event.keystroke.key_char
+                    && !ch.is_empty()
+                    && !ch.chars().all(char::is_whitespace)
+                    && !ch.chars().any(char::is_control)
+                {
+                    let mut next = self.search_input.read(cx).value().to_string();
+                    next.push_str(ch);
+                    self.search_input.update(cx, |input, cx| {
+                        input.set_value(next.clone(), window, cx);
+                        input.focus(window, cx);
+                    });
+                    self.store.update(cx, |s, cx| s.set_search_query(next, cx));
+                }
+            }
         }
     }
 
@@ -540,9 +712,12 @@ impl DrawerView {
                 })
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_clip_id = None;
-                        this.context_board_id = Some(board_id_ctx.clone());
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = Some(ActiveContextMenu {
+                            target: ContextMenuTarget::Board(board_id_ctx.clone()),
+                            position: event.position,
+                        });
                         cx.notify();
                     }),
                 )
@@ -653,10 +828,11 @@ impl DrawerView {
                     .child(settings_btn),
             );
 
-        // Row 2: Search input (256px) + 7 Type filter chips
-        let filter_types: [(&str, String); 7] = [
+        // Row 2: Search input (256px) + 8 Type filter chips
+        let filter_types: [(&str, String); 8] = [
             ("all", t!("types.all").into_owned()),
             ("text", t!("types.text").into_owned()),
+            ("rich_text", t!("types.rich_text").into_owned()),
             ("link", t!("types.link").into_owned()),
             ("image", t!("types.image").into_owned()),
             ("file", t!("types.file").into_owned()),
@@ -722,9 +898,7 @@ impl DrawerView {
         }
 
         let count = stack.items.len();
-        let store_next = self.store.clone();
         let store_clear = self.store.clone();
-        let cb_close = self.callbacks.on_close_drawer.clone();
 
         let mut center = div()
             .flex()
@@ -744,7 +918,6 @@ impl DrawerView {
             );
         } else {
             for (idx, item) in stack.items.iter().enumerate() {
-                let rm_id = item.id.clone();
                 let store_rm = self.store.clone();
                 center = center.child(
                     div()
@@ -783,7 +956,7 @@ impl DrawerView {
                                 .hover(|s| s.bg(colors.accent).text_color(colors.foreground))
                                 .on_click(move |_, _, cx| {
                                     store_rm.update(cx, |s, cx| {
-                                        s.remove_from_paste_stack(rm_id.clone(), cx);
+                                        s.remove_from_paste_stack_at(idx, cx);
                                     });
                                 })
                                 .child("×"),
@@ -851,12 +1024,9 @@ impl DrawerView {
                             )
                             .h(px(24.))
                             .when(count > 0, |d| {
-                                d.on_click(move |_, window, cx| {
-                                    store_next.update(cx, |s, cx| {
-                                        s.paste_next_from_stack(None, cx);
-                                    });
-                                    (cb_close)(false, window, cx);
-                                })
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.paste_stack_next_and_close(window, cx);
+                                }))
                             }),
                         )
                         .child(
@@ -971,12 +1141,13 @@ impl DrawerView {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 let val = this.rename_input.read(cx).value().to_string();
                                 this.store.update(cx, |s, cx| {
                                     s.commit_rename(clip_id_save.clone(), val, cx);
                                 });
+                                window.focus(&this.focus_handle, cx);
                             }))
                             .child("✓"),
                     )
@@ -991,10 +1162,11 @@ impl DrawerView {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .on_click(move |_, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 store_cancel.update(cx, |s, cx| s.cancel_rename(cx));
-                            })
+                                window.focus(&this.focus_handle, cx);
+                            }))
                             .child("×"),
                     ),
             );
@@ -1210,8 +1382,7 @@ impl DrawerView {
                 if this.store.read(cx).is_editing_clip() {
                     return;
                 }
-                this.context_clip_id = None;
-                this.context_board_id = None;
+                this.context_menu = None;
                 let now = Instant::now();
                 let is_double = this.last_click.as_ref().is_some_and(|(id, at)| {
                     id == &clip_id_click && now.duration_since(*at) < Duration::from_millis(350)
@@ -1219,17 +1390,21 @@ impl DrawerView {
                 this.last_click = Some((clip_id_click.clone(), now));
                 this.store.update(cx, |s, cx| s.select_index(index, cx));
                 if is_double {
-                    this.store
-                        .update(cx, |s, cx| s.paste_clip(clip_id_click.clone(), None, cx));
-                    (this.callbacks.on_close_drawer)(false, window, cx);
+                    this.paste_and_close(clip_id_click.clone(), None, window, cx);
+                } else {
+                    window.focus(&this.focus_handle, cx);
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    this.context_board_id = None;
-                    this.context_clip_id = Some(clip_id_ctx.clone());
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = Some(ActiveContextMenu {
+                        target: ContextMenuTarget::Clip(clip_id_ctx.clone()),
+                        position: event.position,
+                    });
                     this.store.update(cx, |s, cx| s.select_index(index, cx));
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }),
             )
@@ -1410,323 +1585,376 @@ impl DrawerView {
         container
     }
 
-    fn render_context_menus(&self, colors: &ApasteColors, cx: &mut Context<Self>) -> Option<Div> {
-        if let Some(ref clip_id) = self.context_clip_id {
-            let clip = self
-                .store
-                .read(cx)
-                .clips()
-                .iter()
-                .find(|c| &c.id == clip_id)?
-                .clone();
-            let pinboards = self.store.read(cx).pinboards().to_vec();
-            let active_board = self.store.read(cx).active_pinboard_id().to_owned();
+    fn render_context_menus(
+        &self,
+        colors: &ApasteColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu_state = self.context_menu.clone()?;
 
-            let mut menu = div()
-                .absolute()
-                .right(px(24.))
-                .top(px(76.))
-                .w(px(210.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.popover)
-                .p(px(4.))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(2.));
+        let panel: Div = match &menu_state.target {
+            ContextMenuTarget::Clip(clip_id) => {
+                let clip = self
+                    .store
+                    .read(cx)
+                    .clips()
+                    .iter()
+                    .find(|c| &c.id == clip_id)?
+                    .clone();
+                let pinboards = self.store.read(cx).pinboards().to_vec();
+                let active_board = self.store.read(cx).active_pinboard_id().to_owned();
 
-            let items: Vec<(&str, String, bool)> = vec![
-                ("paste", t!("card.paste").into_owned(), false),
-                ("paste_plain", t!("card.pastePlain").into_owned(), false),
-                ("copy", t!("card.copy").into_owned(), false),
-                ("preview", t!("card.preview").into_owned(), false),
-                ("rename", t!("card.rename").into_owned(), false),
-                (
-                    "pin",
-                    if clip.is_pinned {
-                        t!("card.unpin").into_owned()
-                    } else {
-                        t!("card.pin").into_owned()
-                    },
-                    false,
-                ),
-                ("stack", t!("card.addToStack").into_owned(), false),
-            ];
+                let mut menu = div()
+                    .debug_selector(|| "context-menu".to_owned())
+                    .w(px(216.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.popover)
+                    .p(px(4.))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.));
 
-            for (action, label, danger) in items {
-                let cid = clip.id.clone();
-                let init_title = clip.custom_title.clone().unwrap_or_default();
-                let act = action.to_owned();
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!("ctx-clip-{action}")))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(if danger {
-                            colors.danger
+                let mut items: Vec<(&str, String)> = vec![("paste", t!("card.paste").into_owned())];
+                if clip.item_type != ClipType::Image {
+                    items.push(("paste_plain", t!("card.pastePlain").into_owned()));
+                }
+                items.extend([
+                    ("copy", t!("card.copy").into_owned()),
+                    ("preview", t!("card.preview").into_owned()),
+                    ("rename", t!("card.rename").into_owned()),
+                    (
+                        "pin",
+                        if clip.is_pinned {
+                            t!("card.unpin").into_owned()
                         } else {
-                            colors.foreground
-                        })
-                        .hover(|s| s.bg(colors.accent))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.context_clip_id = None;
-                            match act.as_str() {
-                                "paste" => {
-                                    this.store
-                                        .update(cx, |s, cx| s.paste_clip(cid.clone(), None, cx));
-                                    (this.callbacks.on_close_drawer)(false, window, cx);
-                                }
-                                "paste_plain" => {
-                                    this.store.update(cx, |s, cx| {
-                                        s.paste_clip(cid.clone(), Some(true), cx)
-                                    });
-                                    (this.callbacks.on_close_drawer)(false, window, cx);
-                                }
-                                "copy" => {
-                                    this.store
-                                        .update(cx, |s, cx| s.copy_clip(cid.clone(), false, cx));
-                                }
-                                "preview" => {
-                                    this.store
-                                        .update(cx, |s, cx| s.open_preview(cid.clone(), cx));
-                                }
-                                "rename" => {
-                                    this.begin_inline_rename(
-                                        cid.clone(),
-                                        init_title.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                                "pin" => {
-                                    this.store.update(cx, |s, cx| s.toggle_pin(cid.clone(), cx));
-                                }
-                                "stack" => {
-                                    this.store
-                                        .update(cx, |s, cx| s.push_to_paste_stack(cid.clone(), cx));
-                                }
-                                _ => {}
-                            }
-                        }))
-                        .child(label),
-                );
-            }
+                            t!("card.pin").into_owned()
+                        },
+                    ),
+                    ("stack", t!("card.addToStack").into_owned()),
+                ]);
 
-            if active_board != "all" {
-                let cid = clip.id.clone();
-                let bid = active_board.clone();
-                menu = menu.child(
-                    div()
-                        .id("ctx-clip-rm-board")
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(colors.foreground)
-                        .hover(|s| s.bg(colors.accent))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_clip_id = None;
-                            this.store.update(cx, |s, cx| {
-                                s.remove_from_pinboard(cid.clone(), bid.clone(), cx);
-                            });
-                        }))
-                        .child(t!("card.removeFromPinboard").into_owned()),
-                );
-            }
-
-            if !pinboards.is_empty() {
-                menu = menu.child(div().h(px(1.)).bg(colors.border).my(px(2.)));
-                for board in &pinboards {
-                    let member = clip.pinboard_ids.contains(&board.id);
+                for (action, label) in items {
                     let cid = clip.id.clone();
-                    let bid = board.id.clone();
-                    let dot = parse_hex_color(&board.color).unwrap_or(colors.primary);
+                    let init_title = clip.custom_title.clone().unwrap_or_default();
+                    let act = action.to_owned();
                     menu = menu.child(
                         div()
-                            .id(SharedString::from(format!("ctx-clip-pb-{}", board.id)))
+                            .id(SharedString::from(format!("ctx-clip-{action}")))
                             .px(px(8.))
-                            .py(px(4.))
+                            .py(px(5.))
                             .rounded(px(6.))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(colors.foreground)
+                            .hover(|s| s.bg(colors.accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = None;
+                                match act.as_str() {
+                                    "paste" => {
+                                        this.paste_and_close(cid.clone(), None, window, cx);
+                                    }
+                                    "paste_plain" => {
+                                        this.paste_and_close(cid.clone(), Some(true), window, cx);
+                                    }
+                                    "copy" => {
+                                        this.store.update(cx, |s, cx| {
+                                            s.copy_clip(cid.clone(), false, cx)
+                                        });
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    "preview" => {
+                                        this.store
+                                            .update(cx, |s, cx| s.open_preview(cid.clone(), cx));
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    "rename" => {
+                                        this.begin_inline_rename(
+                                            cid.clone(),
+                                            init_title.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    "pin" => {
+                                        this.store
+                                            .update(cx, |s, cx| s.toggle_pin(cid.clone(), cx));
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    "stack" => {
+                                        this.store.update(cx, |s, cx| {
+                                            s.push_to_paste_stack(cid.clone(), cx)
+                                        });
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .child(label),
+                    );
+                }
+
+                if active_board != "all" {
+                    let cid = clip.id.clone();
+                    let bid = active_board.clone();
+                    menu = menu.child(
+                        div()
+                            .id("ctx-clip-rm-board")
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(colors.foreground)
+                            .hover(|s| s.bg(colors.accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = None;
+                                this.store.update(cx, |s, cx| {
+                                    s.remove_from_pinboard(cid.clone(), bid.clone(), cx);
+                                });
+                                window.focus(&this.focus_handle, cx);
+                            }))
+                            .child(t!("card.removeFromPinboard").into_owned()),
+                    );
+                }
+
+                if !pinboards.is_empty() {
+                    menu = menu
+                        .child(div().h(px(1.)).bg(colors.border).my(px(2.)))
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.muted_foreground)
+                                .child(t!("card.addToPinboard").into_owned()),
+                        );
+                    let mut pb_list = div()
+                        .id("ctx-clip-pinboards-scroll")
+                        .max_h(px(156.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.));
+                    for board in &pinboards {
+                        let member = clip.pinboard_ids.contains(&board.id);
+                        let cid = clip.id.clone();
+                        let bid = board.id.clone();
+                        let dot = parse_hex_color(&board.color).unwrap_or(colors.primary);
+                        pb_list = pb_list.child(
+                            div()
+                                .id(SharedString::from(format!("ctx-clip-pb-{}", board.id)))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(colors.foreground)
+                                .hover(|s| s.bg(colors.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.store.update(cx, |s, cx| {
+                                        if member {
+                                            s.remove_from_pinboard(cid.clone(), bid.clone(), cx);
+                                        } else {
+                                            s.assign_to_pinboard(cid.clone(), bid.clone(), cx);
+                                        }
+                                    });
+                                    window.focus(&this.focus_handle, cx);
+                                }))
+                                .child(div().size(px(8.)).rounded_full().bg(dot).flex_shrink_0())
+                                .child(div().truncate().child(format!(
+                                    "{}{}",
+                                    if member { "✓ " } else { "" },
+                                    board.name
+                                ))),
+                        );
+                    }
+                    menu = menu.child(pb_list);
+                }
+
+                let del_id = clip.id.clone();
+                menu.child(div().h(px(1.)).bg(colors.border).my(px(2.)))
+                    .child(
+                        div()
+                            .id("ctx-clip-delete")
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(colors.danger)
+                            .hover(|s| s.bg(colors.danger.opacity(0.15)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = None;
+                                this.store
+                                    .update(cx, |s, cx| s.delete_clip(del_id.clone(), cx));
+                                window.focus(&this.focus_handle, cx);
+                            }))
+                            .child(t!("card.delete").into_owned()),
+                    )
+            }
+            ContextMenuTarget::Board(board_id) => {
+                let boards = self.store.read(cx).pinboards().to_vec();
+                let pos = boards.iter().position(|b| &b.id == board_id)?;
+                let board = boards[pos].clone();
+                let board_edit = board.clone();
+                let board_del = board.clone();
+                let bid_left = board.id.clone();
+                let bid_right = board.id.clone();
+
+                let mut menu = div()
+                    .debug_selector(|| "context-menu".to_owned())
+                    .w(px(176.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.popover)
+                    .p(px(4.))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .id("ctx-pb-edit")
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(6.))
                             .text_xs()
                             .cursor_pointer()
                             .text_color(colors.foreground)
                             .hover(|s| s.bg(colors.accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_clip_id = None;
+                                cx.stop_propagation();
+                                this.context_menu = None;
                                 this.store.update(cx, |s, cx| {
-                                    if member {
-                                        s.remove_from_pinboard(cid.clone(), bid.clone(), cx);
-                                    } else {
-                                        s.assign_to_pinboard(cid.clone(), bid.clone(), cx);
-                                    }
+                                    s.open_edit_pinboard_dialog(&board_edit, cx);
                                 });
                             }))
-                            .child(div().size(px(8.)).rounded_full().bg(dot))
-                            .child(format!("{}{}", if member { "✓ " } else { "" }, board.name)),
+                            .child(t!("drawer.editPinboard").into_owned()),
                     );
+
+                if boards.len() > 1 {
+                    if pos > 0 {
+                        menu = menu.child(
+                            div()
+                                .id("ctx-pb-left")
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(colors.foreground)
+                                .hover(|s| s.bg(colors.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.store
+                                        .update(cx, |s, cx| s.move_pinboard_by(&bid_left, -1, cx));
+                                    window.focus(&this.focus_handle, cx);
+                                }))
+                                .child(t!("drawer.movePinboardLeft").into_owned()),
+                        );
+                    }
+                    if pos + 1 < boards.len() {
+                        menu = menu.child(
+                            div()
+                                .id("ctx-pb-right")
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(colors.foreground)
+                                .hover(|s| s.bg(colors.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.store
+                                        .update(cx, |s, cx| s.move_pinboard_by(&bid_right, 1, cx));
+                                    window.focus(&this.focus_handle, cx);
+                                }))
+                                .child(t!("drawer.movePinboardRight").into_owned()),
+                        );
+                    }
                 }
-            }
 
-            let del_id = clip.id.clone();
-            menu = menu
-                .child(div().h(px(1.)).bg(colors.border).my(px(2.)))
-                .child(
-                    div()
-                        .id("ctx-clip-delete")
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(colors.danger)
-                        .hover(|s| s.bg(colors.danger.opacity(0.15)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_clip_id = None;
-                            this.store
-                                .update(cx, |s, cx| s.delete_clip(del_id.clone(), cx));
-                        }))
-                        .child(t!("card.delete").into_owned()),
-                );
-
-            return Some(menu);
-        }
-
-        if let Some(ref board_id) = self.context_board_id {
-            let boards = self.store.read(cx).pinboards().to_vec();
-            let pos = boards.iter().position(|b| &b.id == board_id)?;
-            let board = boards[pos].clone();
-            let board_edit = board.clone();
-            let board_del = board.clone();
-            let bid_left = board.id.clone();
-            let bid_right = board.id.clone();
-
-            let mut menu = div()
-                .absolute()
-                .left(px(120.))
-                .top(px(40.))
-                .w(px(176.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.popover)
-                .p(px(4.))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .id("ctx-pb-edit")
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(colors.foreground)
-                        .hover(|s| s.bg(colors.accent))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_board_id = None;
-                            this.store
-                                .update(cx, |s, cx| s.open_edit_pinboard_dialog(&board_edit, cx));
-                        }))
-                        .child(t!("drawer.editPinboard").into_owned()),
-                );
-
-            if boards.len() > 1 {
-                if pos > 0 {
-                    menu = menu.child(
+                menu.child(div().h(px(1.)).bg(colors.border).my(px(2.)))
+                    .child(
                         div()
-                            .id("ctx-pb-left")
+                            .id("ctx-pb-delete")
                             .px(px(8.))
                             .py(px(5.))
                             .rounded(px(6.))
                             .text_xs()
                             .cursor_pointer()
-                            .text_color(colors.foreground)
-                            .hover(|s| s.bg(colors.accent))
+                            .text_color(colors.danger)
+                            .hover(|s| s.bg(colors.danger.opacity(0.15)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_board_id = None;
-                                this.store
-                                    .update(cx, |s, cx| s.move_pinboard_by(&bid_left, -1, cx));
+                                cx.stop_propagation();
+                                this.context_menu = None;
+                                this.store.update(cx, |s, cx| {
+                                    s.open_delete_pinboard_dialog(board_del.clone(), cx);
+                                });
                             }))
-                            .child(t!("drawer.movePinboardLeft").into_owned()),
-                    );
-                }
-                if pos + 1 < boards.len() {
-                    menu = menu.child(
-                        div()
-                            .id("ctx-pb-right")
-                            .px(px(8.))
-                            .py(px(5.))
-                            .rounded(px(6.))
-                            .text_xs()
-                            .cursor_pointer()
-                            .text_color(colors.foreground)
-                            .hover(|s| s.bg(colors.accent))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_board_id = None;
-                                this.store
-                                    .update(cx, |s, cx| s.move_pinboard_by(&bid_right, 1, cx));
-                            }))
-                            .child(t!("drawer.movePinboardRight").into_owned()),
-                    );
-                }
+                            .child(t!("drawer.deletePinboard").into_owned()),
+                    )
             }
+        };
 
-            menu = menu
-                .child(div().h(px(1.)).bg(colors.border).my(px(2.)))
-                .child(
-                    div()
-                        .id("ctx-pb-delete")
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(colors.danger)
-                        .hover(|s| s.bg(colors.danger.opacity(0.15)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_board_id = None;
-                            this.store.update(cx, |s, cx| {
-                                s.open_delete_pinboard_dialog(board_del.clone(), cx);
-                            });
-                        }))
-                        .child(t!("drawer.deletePinboard").into_owned()),
-                );
-
-            return Some(menu);
-        }
-
-        None
+        Some(
+            deferred(
+                anchored()
+                    .position(menu_state.position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        panel
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down_out(cx.listener(
+                                |this, event: &MouseDownEvent, window, cx| {
+                                    this.context_menu = None;
+                                    if event.button == MouseButton::Left {
+                                        cx.stop_propagation();
+                                    }
+                                    this.ensure_drawer_focus(window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+            .beyond_window()
+            .into_any_element(),
+        )
     }
 
-    fn render_modals(&self, colors: &ApasteColors, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_modals(&self, colors: &ApasteColors, cx: &mut Context<Self>) -> Option<AnyElement> {
         // 1. QuickPreview modal
         if let Some(clip) = self.store.read(cx).preview_clip().cloned() {
             let title = clip
                 .custom_title
                 .clone()
                 .unwrap_or_else(|| clip.title.clone());
-            let store_close = self.store.clone();
             let store_stack = self.store.clone();
-            let store_plain = self.store.clone();
-            let store_paste = self.store.clone();
-            let cb_close1 = self.callbacks.on_close_drawer.clone();
-            let cb_close2 = self.callbacks.on_close_drawer.clone();
+            let store_copy_plain = self.store.clone();
             let cid_stack = clip.id.clone();
             let cid_rename = clip.id.clone();
+            let cid_copy_plain = clip.id.clone();
             let cid_plain = clip.id.clone();
             let cid_paste = clip.id.clone();
+            let is_image = clip.item_type == ClipType::Image;
             let rename_init = clip.custom_title.clone().unwrap_or_default();
 
             let mut meta = div()
@@ -1772,11 +2000,11 @@ impl DrawerView {
             }
 
             let content_box = div()
+                .id("preview-content-scroll")
                 .w_full()
                 .flex_1()
                 .min_h(px(100.))
                 .max_h(px(160.))
-                .overflow_hidden()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(colors.border)
@@ -1839,10 +2067,12 @@ impl DrawerView {
                             .clone()
                             .unwrap_or_else(|| clip.title.clone()),
                     ),
-                });
+                })
+                .overflow_y_scrollbar();
 
             return Some(
                 div()
+                    .id("preview-backdrop")
                     .absolute()
                     .inset_0()
                     .bg(colors.foreground.opacity(0.25))
@@ -1850,8 +2080,19 @@ impl DrawerView {
                     .items_center()
                     .justify_center()
                     .p(px(12.))
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.store.update(cx, |s, cx| s.close_preview(cx));
+                            window.focus(&this.focus_handle, cx);
+                        }),
+                    )
                     .child(
                         div()
+                            .id("preview-dialog")
                             .w(px(620.))
                             .max_h(px(310.))
                             .rounded(px(12.))
@@ -1863,6 +2104,9 @@ impl DrawerView {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -1887,9 +2131,10 @@ impl DrawerView {
                                             colors,
                                         )
                                         .on_click(
-                                            move |_, _, cx| {
-                                                store_close.update(cx, |s, cx| s.close_preview(cx));
-                                            },
+                                            cx.listener(|this, _, window, cx| {
+                                                this.store.update(cx, |s, cx| s.close_preview(cx));
+                                                window.focus(&this.focus_handle, cx);
+                                            }),
                                         ),
                                     ),
                             )
@@ -1945,33 +2190,57 @@ impl DrawerView {
                                                         );
                                                     },
                                                 )),
-                                            ),
+                                            )
+                                            .when(!is_image, |d| {
+                                                d.child(
+                                                    action_button(
+                                                        "preview-copy-plain",
+                                                        t!("preview.copyPlain").into_owned(),
+                                                        ButtonKind::Secondary,
+                                                        false,
+                                                        colors,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        store_copy_plain.update(cx, |s, cx| {
+                                                            s.copy_clip(
+                                                                cid_copy_plain.clone(),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .gap(px(6.))
-                                            .child(
-                                                action_button(
-                                                    "preview-paste-plain",
-                                                    t!("card.pastePlain").into_owned(),
-                                                    ButtonKind::Secondary,
-                                                    false,
-                                                    colors,
+                                            .when(!is_image, |d| {
+                                                d.child(
+                                                    action_button(
+                                                        "preview-paste-plain",
+                                                        t!("card.pastePlain").into_owned(),
+                                                        ButtonKind::Secondary,
+                                                        false,
+                                                        colors,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.store.update(cx, |s, cx| {
+                                                                s.close_preview(cx);
+                                                            });
+                                                            this.paste_and_close(
+                                                                cid_plain.clone(),
+                                                                Some(true),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                                 )
-                                                .on_click(move |_, window, cx| {
-                                                    store_plain.update(cx, |s, cx| {
-                                                        s.close_preview(cx);
-                                                        s.paste_clip(
-                                                            cid_plain.clone(),
-                                                            Some(true),
-                                                            cx,
-                                                        );
-                                                    });
-                                                    (cb_close1)(false, window, cx);
-                                                }),
-                                            )
+                                            })
                                             .child(
                                                 action_button(
                                                     "preview-paste-now",
@@ -1980,17 +2249,24 @@ impl DrawerView {
                                                     false,
                                                     colors,
                                                 )
-                                                .on_click(move |_, window, cx| {
-                                                    store_paste.update(cx, |s, cx| {
-                                                        s.close_preview(cx);
-                                                        s.paste_clip(cid_paste.clone(), None, cx);
-                                                    });
-                                                    (cb_close2)(false, window, cx);
-                                                }),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.store.update(cx, |s, cx| {
+                                                            s.close_preview(cx);
+                                                        });
+                                                        this.paste_and_close(
+                                                            cid_paste.clone(),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                             ),
                                     ),
                             ),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
 
@@ -2033,14 +2309,26 @@ impl DrawerView {
 
             return Some(
                 div()
+                    .id("pb-dialog-backdrop")
                     .absolute()
                     .inset_0()
                     .bg(colors.foreground.opacity(0.25))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.store.update(cx, |s, cx| s.close_pinboard_dialog(cx));
+                            window.focus(&this.focus_handle, cx);
+                        }),
+                    )
                     .child(
                         div()
+                            .id("pb-dialog-panel")
                             .w(px(380.))
                             .rounded(px(12.))
                             .border_1()
@@ -2051,6 +2339,9 @@ impl DrawerView {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(
                                 div()
                                     .text_sm()
@@ -2076,11 +2367,12 @@ impl DrawerView {
                                             colors,
                                         )
                                         .on_click(
-                                            move |_, _, cx| {
+                                            cx.listener(move |this, _, window, cx| {
                                                 store_cancel.update(cx, |s, cx| {
                                                     s.close_pinboard_dialog(cx);
                                                 });
-                                            },
+                                                window.focus(&this.focus_handle, cx);
+                                            }),
                                         ),
                                     )
                                     .child(
@@ -2092,13 +2384,14 @@ impl DrawerView {
                                             colors,
                                         )
                                         .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.submit_pinboard_dialog(cx);
+                                            cx.listener(|this, _, window, cx| {
+                                                this.submit_pinboard_dialog(window, cx);
                                             }),
                                         ),
                                     ),
                             ),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
 
@@ -2109,14 +2402,27 @@ impl DrawerView {
             let bid = board.id.clone();
             return Some(
                 div()
+                    .id("del-pb-backdrop")
                     .absolute()
                     .inset_0()
                     .bg(colors.foreground.opacity(0.25))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.store
+                                .update(cx, |s, cx| s.close_delete_pinboard_dialog(cx));
+                            window.focus(&this.focus_handle, cx);
+                        }),
+                    )
                     .child(
                         div()
+                            .id("del-pb-panel")
                             .w(px(380.))
                             .rounded(px(12.))
                             .border_1()
@@ -2127,6 +2433,9 @@ impl DrawerView {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(
                                 div()
                                     .text_sm()
@@ -2153,11 +2462,12 @@ impl DrawerView {
                                             colors,
                                         )
                                         .on_click(
-                                            move |_, _, cx| {
+                                            cx.listener(move |this, _, window, cx| {
                                                 store_cancel.update(cx, |s, cx| {
                                                     s.close_delete_pinboard_dialog(cx);
                                                 });
-                                            },
+                                                window.focus(&this.focus_handle, cx);
+                                            }),
                                         ),
                                     )
                                     .child(
@@ -2169,15 +2479,17 @@ impl DrawerView {
                                             colors,
                                         )
                                         .on_click(
-                                            move |_, _, cx| {
+                                            cx.listener(move |this, _, window, cx| {
                                                 store_confirm.update(cx, |s, cx| {
                                                     s.delete_pinboard(bid.clone(), cx);
                                                 });
-                                            },
+                                                window.focus(&this.focus_handle, cx);
+                                            }),
                                         ),
                                     ),
                             ),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
 
@@ -2252,6 +2564,7 @@ impl Focusable for DrawerView {
 impl Render for DrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_dialog_inputs(window, cx);
+        self.ensure_drawer_focus(window, cx);
 
         let scroll_seq = self.store.read(cx).scroll_to_latest_seq();
         if scroll_seq != self.last_scroll_seq {
@@ -2283,51 +2596,143 @@ impl Render for DrawerView {
                 .flex_1()
                 .w_full()
                 .child(empty_state_el(title, desc, &colors))
+                .into_any_element()
         } else {
             let sizes: Rc<Vec<Size<Pixels>>> =
                 Rc::new(vec![
                     size(px(CARD_WIDTH + CARD_GAP), px(CARD_HEIGHT));
                     clip_count
                 ]);
-            div().flex_1().w_full().py(px(2.)).child(
-                h_virtual_list(
-                    cx.entity(),
-                    "card-strip",
-                    sizes,
-                    move |view, range, _w, cx| {
-                        let colors = ApasteColors::current(cx);
-                        let store_ref = view.store.read(cx);
-                        let selected_idx = store_ref.selected_index();
-                        let editing_id = store_ref.editing_clip_id().map(str::to_owned);
-                        let active_board = store_ref.active_pinboard_id().to_owned();
-                        let clips: Vec<ClipItem> = store_ref.clips()[range.clone()].to_vec();
-                        clips
-                            .iter()
-                            .enumerate()
-                            .map(|(offset, clip)| {
-                                let idx = range.start + offset;
-                                let is_ed = editing_id.as_deref() == Some(clip.id.as_str());
-                                view.render_clip_card(
-                                    idx,
-                                    clip,
-                                    idx == selected_idx,
-                                    is_ed,
-                                    &active_board,
-                                    &colors,
-                                    cx,
+            let bottom_pad = if stack_bar.is_some() { px(2.) } else { px(14.) };
+            let wheel_handle = self.scroll_handle.clone();
+            div()
+                .id("card-strip-container")
+                .debug_selector(|| "card-strip-container".to_owned())
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .pt(px(2.))
+                .pb(bottom_pad)
+                .on_scroll(cx.listener(move |_, event: &ScrollEvent, _window, cx| {
+                    // Translate vertical-dominant precision touchpad swipes to horizontal scrolling;
+                    // standard mouse wheels (`ScrollDelta::Lines`) are handled in capture phase by
+                    // `ScrollableMask::vertical_wheel`, and horizontal deltas go directly to
+                    // `h_virtual_list`.
+                    if let ScrollDelta::Pixels(px_delta) = event.delta
+                        && !px_delta.y.is_zero()
+                        && px_delta.y.abs() > px_delta.x.abs()
+                    {
+                        let axis_max = (wheel_handle.content_size().width
+                            - wheel_handle.bounds().size.width)
+                            .max(px(0.));
+                        if axis_max > px(0.) {
+                            let mut offset = wheel_handle.offset();
+                            let current = offset.x.clamp(-axis_max, px(0.));
+                            let next = (current + px_delta.y).clamp(-axis_max, px(0.));
+                            if next != current {
+                                offset.x = next;
+                                wheel_handle.set_offset(offset);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }
+                    }
+                }))
+                .child(
+                    h_virtual_list(
+                        cx.entity(),
+                        "card-strip",
+                        sizes,
+                        move |view, range, window, cx| {
+                            let colors = ApasteColors::current(cx);
+                            let (selected_idx, editing_id, active_board, clips, should_load_more) = {
+                                let store_ref = view.store.read(cx);
+                                let total_loaded = store_ref.clips().len();
+                                let load_more =
+                                    range.end + 15 >= total_loaded && store_ref.has_more_clips();
+                                (
+                                    store_ref.selected_index(),
+                                    store_ref.editing_clip_id().map(str::to_owned),
+                                    store_ref.active_pinboard_id().to_owned(),
+                                    store_ref.clips()[range.clone()].to_vec(),
+                                    load_more,
                                 )
-                            })
-                            .collect()
-                    },
+                            };
+                            if should_load_more {
+                                let store_more = view.store.clone();
+                                window.defer(cx, move |_, cx| {
+                                    store_more.update(cx, |s, cx| s.load_more_clips(cx));
+                                });
+                            }
+                            clips
+                                .iter()
+                                .enumerate()
+                                .map(|(offset, clip)| {
+                                    let idx = range.start + offset;
+                                    let is_ed = editing_id.as_deref() == Some(clip.id.as_str());
+                                    view.render_clip_card(
+                                        idx,
+                                        clip,
+                                        idx == selected_idx,
+                                        is_ed,
+                                        &active_board,
+                                        &colors,
+                                        cx,
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(&self.scroll_handle)
+                    .size_full(),
                 )
-                .track_scroll(&self.scroll_handle)
-                .size_full(),
-            )
+                .child(
+                    ScrollableMask::vertical_wheel(&self.scroll_handle).id("card-strip-wheel"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .debug_selector(|| "card-strip-scrollbar".to_owned())
+                        .child(
+                            Scrollbar::horizontal(&self.scroll_handle)
+                                .id("card-strip-scrollbar")
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout()
+                                .styles(|styles| {
+                                    styles
+                                        .track(|t| t.bg(colors.muted.opacity(0.45)))
+                                        .thumb(|t| {
+                                            t.bg(colors.muted_foreground.opacity(0.45))
+                                                .width(px(6.))
+                                                .inset(px(3.))
+                                                .radius(px(999.))
+                                        })
+                                        .thumb_hover(|t| {
+                                            t.bg(colors.muted_foreground.opacity(0.75))
+                                                .width(px(8.))
+                                                .inset(px(2.))
+                                                .radius(px(999.))
+                                        })
+                                        .thumb_active(|t| {
+                                            t.bg(colors.primary)
+                                                .width(px(8.))
+                                                .inset(px(2.))
+                                                .radius(px(999.))
+                                        })
+                                }),
+                        ),
+                )
+                .into_any_element()
         };
 
         let mut root = div()
             .id("drawer-root")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .relative()

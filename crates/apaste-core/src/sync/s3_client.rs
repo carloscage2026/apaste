@@ -57,10 +57,11 @@ impl S3Client {
                 "S3 Access Key ID and Secret Access Key are required".to_owned(),
             ));
         }
-        let (scheme, rest) = if let Some(r) = trimmed_endpoint.strip_prefix("https://") {
-            ("https", r)
-        } else if let Some(r) = trimmed_endpoint.strip_prefix("http://") {
-            ("http", r)
+        let lower_ep = trimmed_endpoint.to_ascii_lowercase();
+        let (scheme, rest) = if lower_ep.starts_with("https://") {
+            ("https", &trimmed_endpoint[8..])
+        } else if lower_ep.starts_with("http://") {
+            ("http", &trimmed_endpoint[7..])
         } else {
             ("https", trimmed_endpoint)
         };
@@ -169,7 +170,11 @@ impl S3Client {
     fn build_host_and_path(&self, key: &str) -> (String, String) {
         let key_clean = key.trim_start_matches('/');
         if self.force_path_style {
-            let host = format_host_header(&self.endpoint_host, self.endpoint_port);
+            let host = format_host_header(
+                &self.endpoint_scheme,
+                &self.endpoint_host,
+                self.endpoint_port,
+            );
             let path = if key_clean.is_empty() {
                 format!("/{}", uri_encode(&self.bucket, false))
             } else {
@@ -182,7 +187,7 @@ impl S3Client {
             (host, path)
         } else {
             let virtual_host = format!("{}.{}", self.bucket, self.endpoint_host);
-            let host = format_host_header(&virtual_host, self.endpoint_port);
+            let host = format_host_header(&self.endpoint_scheme, &virtual_host, self.endpoint_port);
             let path = if key_clean.is_empty() {
                 "/".to_owned()
             } else {
@@ -317,10 +322,10 @@ fn parse_host_port(authority: &str) -> Result<(String, Option<u16>)> {
     }
 }
 
-fn format_host_header(host: &str, port: Option<u16>) -> String {
-    match port {
-        Some(80 | 443) | None => host.to_owned(),
-        Some(p) => format!("{host}:{p}"),
+fn format_host_header(scheme: &str, host: &str, port: Option<u16>) -> String {
+    match (scheme, port) {
+        (_, None) | ("http", Some(80)) | ("https", Some(443)) => host.to_owned(),
+        (_, Some(p)) => format!("{host}:{p}"),
     }
 }
 
@@ -388,21 +393,25 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
     let mut cur_key = String::new();
     let mut cur_lm = String::new();
     let mut cur_etag = String::new();
-    let mut cur_size = 0u64;
-    let mut is_truncated = false;
-    let mut next_token: Option<String> = None;
+    let mut cur_size_str = String::new();
+    let mut is_truncated_str = String::new();
+    let mut next_token = String::new();
 
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if name == "Contents" {
                     in_contents = true;
                     cur_key.clear();
                     cur_lm.clear();
                     cur_etag.clear();
-                    cur_size = 0;
+                    cur_size_str.clear();
+                } else if !in_contents && name == "IsTruncated" {
+                    is_truncated_str.clear();
+                } else if !in_contents && name == "NextContinuationToken" {
+                    next_token.clear();
                 }
                 cur_tag = name;
             }
@@ -410,30 +419,44 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
                 let text = e.unescape().map(|s| s.into_owned()).unwrap_or_default();
                 if in_contents {
                     match cur_tag.as_str() {
-                        "Key" => cur_key = text,
-                        "LastModified" => cur_lm = text,
-                        "ETag" => cur_etag = text.trim_matches('"').to_owned(),
-                        "Size" => cur_size = text.parse().unwrap_or(0),
+                        "Key" => cur_key.push_str(&text),
+                        "LastModified" => cur_lm.push_str(&text),
+                        "ETag" => cur_etag.push_str(&text),
+                        "Size" => cur_size_str.push_str(&text),
                         _ => {}
                     }
                 } else {
                     match cur_tag.as_str() {
-                        "IsTruncated" => is_truncated = text.eq_ignore_ascii_case("true"),
-                        "NextContinuationToken" => next_token = Some(text),
+                        "IsTruncated" => is_truncated_str.push_str(&text),
+                        "NextContinuationToken" => next_token.push_str(&text),
                         _ => {}
                     }
                 }
             }
+            Ok(Event::CData(e)) => {
+                let text = String::from_utf8_lossy(e.as_ref());
+                if in_contents {
+                    match cur_tag.as_str() {
+                        "Key" => cur_key.push_str(&text),
+                        "LastModified" => cur_lm.push_str(&text),
+                        "ETag" => cur_etag.push_str(&text),
+                        "Size" => cur_size_str.push_str(&text),
+                        _ => {}
+                    }
+                } else if cur_tag == "NextContinuationToken" {
+                    next_token.push_str(&text);
+                }
+            }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if name == "Contents" && in_contents {
                     in_contents = false;
                     if !cur_key.is_empty() {
                         items.push(S3ObjectSummary {
                             key: cur_key.clone(),
                             last_modified: cur_lm.clone(),
-                            etag: cur_etag.clone(),
-                            size: cur_size,
+                            etag: cur_etag.trim_matches('"').to_owned(),
+                            size: cur_size_str.trim().parse().unwrap_or(0),
                         });
                     }
                 }
@@ -446,7 +469,12 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
         buf.clear();
     }
 
-    let token = if is_truncated { next_token } else { None };
+    let is_truncated = is_truncated_str.trim().eq_ignore_ascii_case("true");
+    let token = if is_truncated && !next_token.is_empty() {
+        Some(next_token)
+    } else {
+        None
+    };
     Ok((items, token))
 }
 
@@ -460,15 +488,18 @@ fn parse_s3_error_xml(xml: &str) -> Option<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                cur_tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                cur_tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
             }
             Ok(Event::Text(e)) => {
                 let text = e.unescape().map(|s| s.into_owned()).unwrap_or_default();
                 match cur_tag.as_str() {
-                    "Code" => code = text,
-                    "Message" => message = text,
+                    "Code" => code.push_str(&text),
+                    "Message" => message.push_str(&text),
                     _ => {}
                 }
+            }
+            Ok(Event::End(_)) => {
+                cur_tag.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => return None,
