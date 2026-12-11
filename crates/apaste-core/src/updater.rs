@@ -106,31 +106,27 @@ pub fn current_platform_key() -> &'static str {
     }
 }
 
-/// Compare two SemVer strings (`MAJOR.MINOR.PATCH[-prerelease]`). Returns `true` if `remote > current`.
-pub fn is_newer_version(current: &str, remote: &str) -> bool {
-    let parse = |v: &str| -> (u64, u64, u64, Option<String>) {
-        let trimmed = v.trim().trim_start_matches('v');
-        let (core, pre) = match trimmed.split_once('-') {
-            Some((c, p)) => (c, Some(p.to_owned())),
-            None => (trimmed, None),
-        };
-        let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
-        let maj = parts.next().unwrap_or(0);
-        let min = parts.next().unwrap_or(0);
-        let pat = parts.next().unwrap_or(0);
-        (maj, min, pat, pre)
+/// Parse a release version (`1.2.3`, `1.2.3-beta.4`, with an optional leading `v`) per SemVer 2.0.
+fn parse_version(raw: &str) -> Result<semver::Version> {
+    let trimmed = raw.trim();
+    let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    semver::Version::parse(bare)
+        .map_err(|e| CoreError::Updater(format!("invalid version {raw:?}: {e}")))
+}
+
+/// Compare two SemVer 2.0 versions. Returns `Ok(true)` if `remote` has higher precedence than
+/// `current`, and an error if either is not a valid version.
+///
+/// Pre-release identifiers compare numerically when both are numeric (`beta.10 > beta.9`),
+/// build metadata is ignored.
+pub fn is_newer_version(current: &str, remote: &str) -> Result<bool> {
+    // `semver::Version`'s ordering falls back to build metadata as a final tie-breaker, which
+    // SemVer 2.0 section 10 says must not affect precedence.
+    let without_build = |mut v: semver::Version| {
+        v.build = semver::BuildMetadata::EMPTY;
+        v
     };
-    let (cmaj, cmin, cpat, cpre) = parse(current);
-    let (rmaj, rmin, rpat, rpre) = parse(remote);
-    if (rmaj, rmin, rpat) != (cmaj, cmin, cpat) {
-        return (rmaj, rmin, rpat) > (cmaj, cmin, cpat);
-    }
-    match (cpre, rpre) {
-        (Some(_), None) => true,  // stable > prerelease
-        (None, Some(_)) => false, // prerelease < stable
-        (None, None) => false,
-        (Some(c), Some(r)) => r > c,
-    }
+    Ok(without_build(parse_version(remote)?) > without_build(parse_version(current)?))
 }
 
 /// Check GitHub Releases for a signed update manifest.
@@ -168,7 +164,7 @@ pub fn check_for_update(
     verify_manifest_signature(&manifest_bytes, &sig_text, UPDATE_PUBLIC_KEY_B64)?;
 
     let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes)?;
-    if !is_newer_version(current_version, &manifest.version) {
+    if !is_newer_version(current_version, &manifest.version)? {
         return Ok(UpdateCheckResult {
             current_version: current_version.to_owned(),
             available_version: None,
@@ -268,11 +264,69 @@ mod tests {
 
     #[test]
     fn compares_semver_with_prereleases() {
-        assert!(is_newer_version("0.1.2-beta.6", "0.1.2"));
-        assert!(is_newer_version("0.1.2-beta.5", "0.1.2-beta.6"));
-        assert!(is_newer_version("0.1.2", "0.2.0-alpha.1"));
-        assert!(!is_newer_version("0.2.0", "0.2.0-alpha.1"));
-        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(is_newer_version("0.1.2-beta.6", "0.1.2").unwrap());
+        assert!(is_newer_version("0.1.2-beta.5", "0.1.2-beta.6").unwrap());
+        assert!(is_newer_version("0.1.2", "0.2.0-alpha.1").unwrap());
+        assert!(!is_newer_version("0.2.0", "0.2.0-alpha.1").unwrap());
+        assert!(!is_newer_version("0.2.0", "0.2.0").unwrap());
+    }
+
+    /// `(current, remote, remote_is_newer)`. Each pair is also checked in reverse.
+    const PRECEDENCE: &[(&str, &str, bool)] = &[
+        // Numeric pre-release identifiers compare as numbers, not text.
+        ("0.2.0-beta.9", "0.2.0-beta.10", true),
+        ("0.2.0-beta.2", "0.2.0-beta.11", true),
+        ("0.2.0-beta.1", "0.2.0-beta.2", true),
+        ("0.2.0-alpha.2", "0.2.0-beta.1", true),
+        ("0.2.0-beta.1", "0.2.0", true),
+        ("0.1.2-beta.6", "0.2.0-alpha.1", true),
+        ("v0.2.0-beta.1", "v0.2.0-beta.2", true),
+        // The chain from SemVer 2.0 section 11.
+        ("1.0.0-alpha", "1.0.0-alpha.1", true),
+        ("1.0.0-alpha.1", "1.0.0-alpha.beta", true),
+        ("1.0.0-alpha.beta", "1.0.0-beta", true),
+        ("1.0.0-beta", "1.0.0-beta.2", true),
+        ("1.0.0-beta.2", "1.0.0-beta.11", true),
+        ("1.0.0-beta.11", "1.0.0-rc.1", true),
+        ("1.0.0-rc.1", "1.0.0", true),
+        ("1.0.0-1", "1.0.0-alpha", true),
+        // Build metadata never affects precedence.
+        ("0.2.5", "0.2.6+x", true),
+        ("0.2.0-beta.1+a", "0.2.0-beta.1+b", false),
+        ("0.2.0+a", "0.2.0+b", false),
+        ("0.2.0-beta.1", "0.2.0-beta.1", false),
+    ];
+
+    #[test]
+    fn orders_versions_by_semver_precedence() {
+        for &(current, remote, newer) in PRECEDENCE {
+            assert_eq!(
+                is_newer_version(current, remote).unwrap(),
+                newer,
+                "{remote} newer than {current}"
+            );
+            // Strictly ordered pairs reversed would be a downgrade, equal pairs are no update
+            // either way, so the reverse direction is never an update.
+            assert!(
+                !is_newer_version(remote, current).unwrap(),
+                "{current} must not be offered as an update over {remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_offers_a_downgrade_across_beta_ten() {
+        assert!(!is_newer_version("0.2.0-beta.10", "0.2.0-beta.9").unwrap());
+        assert!(!is_newer_version("0.2.6+x", "0.2.5").unwrap());
+        assert!(!is_newer_version("0.2.0", "0.2.0-beta.9").unwrap());
+    }
+
+    #[test]
+    fn rejects_versions_that_are_not_semver() {
+        for bad in ["", "latest", "1.2", "1.2.3.4", "01.2.3", "1.2.3-", "v"] {
+            assert!(is_newer_version("0.2.0", bad).is_err(), "remote {bad:?}");
+            assert!(is_newer_version(bad, "0.2.0").is_err(), "current {bad:?}");
+        }
     }
 
     #[test]
