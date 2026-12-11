@@ -195,7 +195,11 @@
     "downloadUpdate": "Download Update",
     "downloading": "Downloading update...",
     "installAndRestart": "Install & Restart",
-    "installOnQuit": "Install on Quit"
+    "installOnQuit": "Install on Quit",
+    "autoUpdate": "Download updates automatically",
+    "autoUpdateDesc": "Checks for updates in the background and installs them when you quit aPaste.",
+    "updateReady": "Update ready: v%{version}",
+    "installOnQuitScheduled": "It will install when you quit aPaste."
   },
   "status": {
     "pasted": "Pasted",
@@ -209,6 +213,8 @@
     "nameCleared": "Clip name cleared",
     "addedToPinboard": "Added to %{name}",
     "movedToPinboard": "Moved to %{name}",
-    "removedFromPinboard": "Removed from Pinboard"
+    "removedFromPinboard": "Removed from Pinboard",
+    "updateReady": "Update v%{version} is ready. It installs when you quit.",
+    "installOnQuit": "The update will install when you quit"
   }
 }

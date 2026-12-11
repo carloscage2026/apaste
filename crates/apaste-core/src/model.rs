@@ -235,6 +235,8 @@ pub struct AppSettings {
     pub theme: String,
     pub launch_at_login: bool,
     pub update_channel: String,
+    /// Check for updates in the background and download them for installation on quit.
+    pub auto_update: bool,
     pub sound_effects: bool,
     pub display_mode: String,
 }
@@ -256,6 +258,7 @@ impl Default for AppSettings {
             theme: ThemePreference::System.as_str().to_owned(),
             launch_at_login: false,
             update_channel: UpdateChannel::Stable.as_str().to_owned(),
+            auto_update: true,
             sound_effects: true,
             display_mode: DisplayMode::ActiveWindow.as_str().to_owned(),
         }

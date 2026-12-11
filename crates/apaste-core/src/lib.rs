@@ -633,6 +633,39 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn settings_saved_before_auto_update_existed_keep_their_values() {
+        let tmp = TempDir::new().unwrap();
+        let engine = CoreEngine::open(Some(tmp.path().to_path_buf())).unwrap();
+        // What an earlier version stored: every field except `auto_update`.
+        let stored = r#"{"hotkey":"Alt+Shift+V","stack_hotkey":"Ctrl+Shift+S","direct_paste":false,"plain_text_default":true,"retention_days":7,"max_items":200,"theme":"dark","launch_at_login":true,"update_channel":"beta","sound_effects":false,"display_mode":"cursor"}"#;
+        rusqlite::Connection::open(tmp.path().join("apaste.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, updated_at)
+                 VALUES ('app_settings', ?1, 0)",
+                [stored],
+            )
+            .unwrap();
+
+        let loaded = engine.get_settings().unwrap();
+        assert!(
+            loaded.auto_update,
+            "updates are on unless the user turns them off"
+        );
+        assert_eq!(loaded.update_channel, "beta");
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.retention_days, 7);
+        assert!(!loaded.direct_paste && loaded.plain_text_default && loaded.launch_at_login);
+
+        let mut off = loaded;
+        off.auto_update = false;
+        engine.save_settings(&off).unwrap();
+        let reloaded = engine.get_settings().unwrap();
+        assert!(!reloaded.auto_update, "turning it off sticks");
+        assert_eq!(reloaded.update_channel, "beta");
+    }
+
+    #[test]
     fn end_to_end_ingest_privacy_and_paste_stack() {
         let tmp = TempDir::new().unwrap();
         let engine = CoreEngine::open(Some(tmp.path().to_path_buf())).unwrap();

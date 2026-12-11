@@ -13,6 +13,7 @@ use crate::store::AppStore;
 use crate::theme::apply_theme_preference;
 use crate::windows::WindowCoordinator;
 use apaste_core::CoreEngine;
+use apaste_core::updater;
 use apaste_platform::PlatformService;
 use apaste_platform::single_instance::InstanceGuard;
 use gpui_kit::*;
@@ -54,6 +55,18 @@ fn main() {
         }
     };
     let platform = Arc::new(PlatformService::new());
+
+    tracing::info!("aPaste v{} starting", env!("CARGO_PKG_VERSION"));
+    // Clear what a previous update left behind: the replaced executable beside this one and
+    // downloads of versions that are no longer newer than this one. This runs after the
+    // single-instance lock is held, so a second launch cannot delete a running update.
+    if let Ok(exe) = std::env::current_exe() {
+        updater::install::cleanup_leftovers(&exe);
+    }
+    updater::install::prune_update_downloads(
+        &engine.data_dir().join("updates"),
+        &updater::effective_current_version(env!("CARGO_PKG_VERSION")),
+    );
 
     // Start OS clipboard watcher feeding directly into CoreEngine off the UI thread.
     let engine_for_watcher = Arc::clone(&engine);
@@ -112,6 +125,35 @@ fn main() {
                         });
                     }
                 }
+            })
+            .detach();
+
+            // Keep the app up to date: look shortly after launch, then every few hours. Builds
+            // that cannot replace themselves, such as ones run from `target/`, never ask.
+            if updater::self_update_supported() {
+                let store_updates = store.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    loop {
+                        cx.update(|cx| {
+                            store_updates.update(cx, |s, cx| s.check_updates_in_background(cx));
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_secs(6 * 60 * 60))
+                            .await;
+                    }
+                })
+                .detach();
+            }
+
+            // Install a downloaded update as the app quits, whether from the tray menu or at
+            // sign-out. Quitting allows only a moment, and this is just two file renames.
+            let store_quit = store.clone();
+            cx.on_app_quit(move |cx| {
+                store_quit.update(cx, |s, _| s.apply_pending_update_on_quit());
+                async {}
             })
             .detach();
 

@@ -1600,8 +1600,29 @@ impl SettingsView {
         let ch_sec =
             settings_section(t!("settings.updateChannel").into_owned(), colors).child(ch_row);
 
+        let s_auto = settings.clone();
+        let store_auto = self.store.clone();
+        let auto_sec = settings_section(t!("settings.autoUpdate").into_owned(), colors).child(
+            toggle_switch_row(
+                "sw-auto-update",
+                t!("settings.autoUpdate").into_owned(),
+                Some(SharedString::from(
+                    t!("settings.autoUpdateDesc").into_owned(),
+                )),
+                settings.auto_update,
+                colors,
+            )
+            .on_click(move |_, _, cx| {
+                let mut next = s_auto.clone();
+                next.auto_update = !next.auto_update;
+                store_auto.update(cx, |s, cx| s.save_settings(next, cx));
+            }),
+        );
+
         let store_check = self.store.clone();
         let store_dl = self.store.clone();
+        let store_install = self.store.clone();
+        let store_on_quit = self.store.clone();
         let busy = matches!(
             upd.status,
             UpdateStatus::Checking | UpdateStatus::Downloading
@@ -1654,7 +1675,12 @@ impl SettingsView {
                             .child(t!("settings.updateAvailable").into_owned()),
                     )
                     .when_some(upd.notes.clone(), |d, n| {
-                        d.child(div().text_xs().text_color(colors.muted_foreground).child(n))
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(shorten_notes(&n)),
+                        )
                     }),
             ),
             UpdateStatus::Downloading => Some(
@@ -1684,10 +1710,30 @@ impl SettingsView {
             ),
             UpdateStatus::Ready => Some(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.success)
-                    .child(t!("settings.updateAvailable").into_owned()),
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.success)
+                            .child(
+                                t!(
+                                    "settings.updateReady",
+                                    version = upd.available_version.clone().unwrap_or_default()
+                                )
+                                .into_owned(),
+                            ),
+                    )
+                    .when(upd.install_on_quit || settings.auto_update, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(t!("settings.installOnQuitScheduled").into_owned()),
+                        )
+                    }),
             ),
             UpdateStatus::Error => Some(
                 div()
@@ -1744,15 +1790,22 @@ impl SettingsView {
                         false,
                         colors,
                     )
-                    .on_click(|_, _, cx| cx.quit()),
+                    .on_click(move |_, _, cx| {
+                        store_install.update(cx, |s, cx| s.install_update_and_restart(cx));
+                    }),
                 )
-                .child(action_button(
-                    "btn-install-quit",
-                    t!("settings.installOnQuit").into_owned(),
-                    ButtonKind::Secondary,
-                    false,
-                    colors,
-                ));
+                .child(
+                    action_button(
+                        "btn-install-quit",
+                        t!("settings.installOnQuit").into_owned(),
+                        ButtonKind::Secondary,
+                        upd.install_on_quit,
+                        colors,
+                    )
+                    .on_click(move |_, _, cx| {
+                        store_on_quit.update(cx, |s, cx| s.schedule_install_on_quit(cx));
+                    }),
+                );
         }
 
         let mut status_sec =
@@ -1768,8 +1821,21 @@ impl SettingsView {
             .flex_col()
             .gap(px(12.))
             .child(ch_sec)
+            .child(auto_sec)
             .child(status_sec)
     }
+}
+
+/// Release notes are the changelog section for the version, which can run long. The Updates tab
+/// shows the start of it, cut at a line boundary.
+fn shorten_notes(notes: &str) -> String {
+    const MAX_CHARS: usize = 600;
+    if notes.chars().count() <= MAX_CHARS {
+        return notes.to_owned();
+    }
+    let head: String = notes.chars().take(MAX_CHARS).collect();
+    let cut = head.rfind('\n').unwrap_or(head.len());
+    format!("{}…", head[..cut].trim_end())
 }
 
 impl Focusable for SettingsView {

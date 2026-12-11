@@ -195,7 +195,11 @@
     "downloadUpdate": "下载更新",
     "downloading": "正在下载更新…",
     "installAndRestart": "安装并重启",
-    "installOnQuit": "退出时安装"
+    "installOnQuit": "退出时安装",
+    "autoUpdate": "自动下载更新",
+    "autoUpdateDesc": "在后台检查更新，并在你退出 aPaste 时安装。",
+    "updateReady": "更新已就绪：v%{version}",
+    "installOnQuitScheduled": "将在你退出 aPaste 时安装。"
   },
   "status": {
     "pasted": "已粘贴",
@@ -209,6 +213,8 @@
     "nameCleared": "已清除名称",
     "addedToPinboard": "已添加到「%{name}」",
     "movedToPinboard": "已移动到「%{name}」",
-    "removedFromPinboard": "已从看板移除"
+    "removedFromPinboard": "已从看板移除",
+    "updateReady": "新版本 v%{version} 已下载，退出时自动安装",
+    "installOnQuit": "将在退出时安装更新"
   }
 }
