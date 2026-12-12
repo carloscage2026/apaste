@@ -103,11 +103,7 @@ impl MediaStore {
 
         let thumb_abs = self.resolve_rel_path(&thumb_rel)?;
         if !thumb_abs.exists() {
-            let thumb_img = if width > MAX_THUMB_DIMENSION || height > MAX_THUMB_DIMENSION {
-                img.thumbnail(MAX_THUMB_DIMENSION, MAX_THUMB_DIMENSION)
-            } else {
-                img
-            };
+            let thumb_img = resize_within(img, MAX_THUMB_DIMENSION);
             let thumb_bytes = encode_png(&thumb_img)?;
             atomic_write(&thumb_abs, &thumb_bytes)?;
         }
@@ -131,11 +127,7 @@ impl MediaStore {
             return Ok(rel);
         }
         let img = image::load_from_memory(raw_image_bytes)?;
-        let resized = if img.width() > MAX_ICON_DIMENSION || img.height() > MAX_ICON_DIMENSION {
-            img.thumbnail(MAX_ICON_DIMENSION, MAX_ICON_DIMENSION)
-        } else {
-            img
-        };
+        let resized = resize_within(img, MAX_ICON_DIMENSION);
         let png = encode_png(&resized)?;
         atomic_write(&abs, &png)?;
         Ok(rel)
@@ -229,6 +221,14 @@ pub fn ensure_png_bytes(raw: &[u8]) -> Result<Vec<u8>> {
     }
     let img = image::load_from_memory(raw)?;
     encode_png(&img)
+}
+
+fn resize_within(img: image::DynamicImage, max_dim: u32) -> image::DynamicImage {
+    if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    }
 }
 
 fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>> {

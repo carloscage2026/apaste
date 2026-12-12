@@ -430,3 +430,39 @@ pub struct SyncTestResult {
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_settings_and_s3_prefix() {
+        let settings = AppSettings {
+            theme: "DARK".to_owned(),
+            update_channel: "unknown".to_owned(),
+            display_mode: "Cursor".to_owned(),
+            ..AppSettings::default()
+        }
+        .normalized();
+        assert_eq!(settings.theme, "dark");
+        assert_eq!(settings.update_channel, "stable");
+        assert_eq!(settings.display_mode, "cursor");
+
+        let cfg = |prefix: &str| S3Config {
+            prefix: prefix.to_owned(),
+            ..S3Config::default()
+        };
+        assert_eq!(cfg("").normalized_prefix(), "");
+        assert_eq!(cfg("///").normalized_prefix(), "");
+        assert_eq!(cfg("/apaste").normalized_prefix(), "apaste/");
+        assert_eq!(cfg("apaste/clips/").normalized_prefix(), "apaste/clips/");
+    }
+
+    #[test]
+    fn parses_clip_type_aliases() {
+        assert_eq!(ClipType::parse_lossy("URL"), Some(ClipType::Link));
+        assert_eq!(ClipType::parse_lossy("files"), Some(ClipType::File));
+        assert_eq!(ClipType::parse_lossy("rich-text"), Some(ClipType::RichText));
+        assert_eq!(ClipType::parse_lossy("unknown"), None);
+    }
+}

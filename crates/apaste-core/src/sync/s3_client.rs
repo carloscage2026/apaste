@@ -1,5 +1,6 @@
-use crate::classifier::sha256_hex;
+use crate::classifier::{hex_lower, sha256_hex};
 use crate::error::{CoreError, Result};
+use crate::model::S3Config;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use quick_xml::Reader;
@@ -32,6 +33,14 @@ pub struct S3Client {
     secret_access_key: String,
     force_path_style: bool,
     agent: ureq::Agent,
+}
+
+struct SignedRequest {
+    url: String,
+    host: String,
+    amz_date: String,
+    payload_hash: String,
+    authorization: String,
 }
 
 impl S3Client {
@@ -90,6 +99,17 @@ impl S3Client {
             force_path_style,
             agent,
         })
+    }
+
+    pub fn from_config(config: &S3Config, secret_access_key: &str) -> Result<Self> {
+        Self::new(
+            &config.endpoint,
+            &config.region,
+            &config.bucket,
+            &config.access_key_id,
+            secret_access_key,
+            config.force_path_style,
+        )
     }
 
     /// Test bucket connectivity (`HEAD` bucket; falls back to `ListObjectsV2 max-keys=1` on 403/405).
@@ -197,14 +217,13 @@ impl S3Client {
         }
     }
 
-    fn send_signed(
+    fn sign_request(
         &self,
         method: &str,
         key: &str,
         query: &[(&str, String)],
         body: &[u8],
-        content_type: Option<&str>,
-    ) -> std::result::Result<Vec<u8>, S3HttpError> {
+    ) -> Result<SignedRequest> {
         let (host, canonical_uri) = self.build_host_and_path(key);
         let canonical_query = build_canonical_query(query);
         let now = Utc::now();
@@ -225,10 +244,8 @@ impl S3Client {
             sha256_hex(canonical_request.as_bytes())
         );
 
-        let signing_key = derive_sigv4_key(&self.secret_access_key, &date_stamp, &self.region)
-            .map_err(S3HttpError::Core)?;
-        let signature =
-            hmac_sha256_hex(&signing_key, string_to_sign.as_bytes()).map_err(S3HttpError::Core)?;
+        let signing_key = derive_sigv4_key(&self.secret_access_key, &date_stamp, &self.region)?;
+        let signature = hmac_sha256_hex(&signing_key, string_to_sign.as_bytes())?;
         let authorization = format!(
             "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
             self.access_key_id
@@ -243,13 +260,34 @@ impl S3Client {
             )
         };
 
+        Ok(SignedRequest {
+            url,
+            host,
+            amz_date,
+            payload_hash,
+            authorization,
+        })
+    }
+
+    fn send_signed(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, String)],
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> std::result::Result<Vec<u8>, S3HttpError> {
+        let signed = self
+            .sign_request(method, key, query, body)
+            .map_err(S3HttpError::Core)?;
+
         let mut req = self
             .agent
-            .request(method, &url)
-            .set("Host", &host)
-            .set("x-amz-date", &amz_date)
-            .set("x-amz-content-sha256", &payload_hash)
-            .set("Authorization", &authorization);
+            .request(method, &signed.url)
+            .set("Host", &signed.host)
+            .set("x-amz-date", &signed.amz_date)
+            .set("x-amz-content-sha256", &signed.payload_hash)
+            .set("Authorization", &signed.authorization);
         if let Some(ct) = content_type {
             req = req.set("Content-Type", ct);
         }
@@ -367,13 +405,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> Result<String> {
-    let bytes = hmac_sha256(key, data)?;
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(out)
+    Ok(hex_lower(&hmac_sha256(key, data)?))
 }
 
 fn derive_sigv4_key(secret: &str, date_stamp: &str, region: &str) -> Result<Vec<u8>> {
@@ -383,6 +415,45 @@ fn derive_sigv4_key(secret: &str, date_stamp: &str, region: &str) -> Result<Vec<
     hmac_sha256(&k_service, b"aws4_request")
 }
 
+#[derive(Default)]
+struct XmlContentsBuilder {
+    key: String,
+    last_modified: String,
+    etag: String,
+    size_str: String,
+}
+
+impl XmlContentsBuilder {
+    fn clear(&mut self) {
+        self.key.clear();
+        self.last_modified.clear();
+        self.etag.clear();
+        self.size_str.clear();
+    }
+
+    fn push_field(&mut self, tag: &str, text: &str) {
+        match tag {
+            "Key" => self.key.push_str(text),
+            "LastModified" => self.last_modified.push_str(text),
+            "ETag" => self.etag.push_str(text),
+            "Size" => self.size_str.push_str(text),
+            _ => {}
+        }
+    }
+
+    fn finish(&self) -> Option<S3ObjectSummary> {
+        if self.key.is_empty() {
+            return None;
+        }
+        Some(S3ObjectSummary {
+            key: self.key.clone(),
+            last_modified: self.last_modified.clone(),
+            etag: self.etag.trim_matches('"').to_owned(),
+            size: self.size_str.trim().parse().unwrap_or(0),
+        })
+    }
+}
+
 fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<String>)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -390,10 +461,7 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
     let mut items = Vec::new();
     let mut in_contents = false;
     let mut cur_tag = String::new();
-    let mut cur_key = String::new();
-    let mut cur_lm = String::new();
-    let mut cur_etag = String::new();
-    let mut cur_size_str = String::new();
+    let mut cur = XmlContentsBuilder::default();
     let mut is_truncated_str = String::new();
     let mut next_token = String::new();
 
@@ -404,10 +472,7 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if name == "Contents" {
                     in_contents = true;
-                    cur_key.clear();
-                    cur_lm.clear();
-                    cur_etag.clear();
-                    cur_size_str.clear();
+                    cur.clear();
                 } else if !in_contents && name == "IsTruncated" {
                     is_truncated_str.clear();
                 } else if !in_contents && name == "NextContinuationToken" {
@@ -418,13 +483,7 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
             Ok(Event::Text(e)) => {
                 let text = e.unescape().map(|s| s.into_owned()).unwrap_or_default();
                 if in_contents {
-                    match cur_tag.as_str() {
-                        "Key" => cur_key.push_str(&text),
-                        "LastModified" => cur_lm.push_str(&text),
-                        "ETag" => cur_etag.push_str(&text),
-                        "Size" => cur_size_str.push_str(&text),
-                        _ => {}
-                    }
+                    cur.push_field(&cur_tag, &text);
                 } else {
                     match cur_tag.as_str() {
                         "IsTruncated" => is_truncated_str.push_str(&text),
@@ -436,13 +495,7 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
             Ok(Event::CData(e)) => {
                 let text = String::from_utf8_lossy(e.as_ref());
                 if in_contents {
-                    match cur_tag.as_str() {
-                        "Key" => cur_key.push_str(&text),
-                        "LastModified" => cur_lm.push_str(&text),
-                        "ETag" => cur_etag.push_str(&text),
-                        "Size" => cur_size_str.push_str(&text),
-                        _ => {}
-                    }
+                    cur.push_field(&cur_tag, &text);
                 } else if cur_tag == "NextContinuationToken" {
                     next_token.push_str(&text);
                 }
@@ -451,13 +504,8 @@ fn parse_list_objects_xml(xml: &str) -> Result<(Vec<S3ObjectSummary>, Option<Str
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if name == "Contents" && in_contents {
                     in_contents = false;
-                    if !cur_key.is_empty() {
-                        items.push(S3ObjectSummary {
-                            key: cur_key.clone(),
-                            last_modified: cur_lm.clone(),
-                            etag: cur_etag.trim_matches('"').to_owned(),
-                            size: cur_size_str.trim().parse().unwrap_or(0),
-                        });
+                    if let Some(summary) = cur.finish() {
+                        items.push(summary);
                     }
                 }
                 cur_tag.clear();
