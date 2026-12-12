@@ -8,6 +8,20 @@
 
 ## [Unreleased]
 
+## [0.2.0-beta.4] - 2026-12-12
+
+> **Beta 预发布**：全面优化三层工作区代码架构，将核心数据库、Windows 平台后端、应用状态管理与抽屉/设置视图拆分为高内聚子模块树，提升可维护性与扩展性；同步加固部分边界安全性与 UI 线程隔离，保持原有数据格式与公开行为 100% 兼容。
+
+### 变更（Changed）
+
+- **核心层模块化（`apaste-core`）**：将 `db.rs` 拆分为 `db/`（`schema`、`clips`、`search`、`pinboards`、`settings`、`sync`、`tests`），抽离 `engine.rs`，模块化 `classifier/` 与 `updater/` 并复用底层工具函数，同时将 S3 同步周期拆分为清晰阶段方法。
+- **平台层抽象与隔离（`apaste-platform`）**：在严格 `#[cfg(target_os = "windows")]` 隔离下将 `windows.rs` 拆分为 `windows/`（`clipboard`、`hooks`、`focus`、`display`），引入内部 `PlatformBackend` trait 统一 Windows/macOS/Linux 实现边界，并补齐键码/显示编解码单元测试。
+- **应用层状态与视图模块化（`apaste-app`）**：将 `store.rs` 拆分为 `store/` 领域子模块，分离 `main.rs`、`runtime.rs` 与 `windows/{mod,events}.rs`；将 `views/drawer.rs` 与 `views/settings.rs` 分别拆分为按功能与设置页组织的子模块树，抽离 `views/shared.rs` 与 `views/settings/form.rs` 复用原语。
+
+### 修复与加固（Fixed）
+
+- **UI 线程与边界安全加固**：将开机自启设置（`set_launch_at_login`）移出 UI 线程执行；修复十六进制色值解析在非 ASCII 字符上的 UTF-8 字节切片风险；补充 27 个单元与模块测试（总测试数提升至 91）。
+
 ## [0.2.0-beta.3] - 2026-12-11
 
 > **Beta 预发布**：全面修复抽屉右键菜单定位、Direct Paste 焦点还原、`Esc`/外点关闭、双击粘贴后二次呼出闪退、卡片流横向滚轮与滚动条缺失，以及 Windows 应用图标统一问题；补齐多格式剪贴板、`Win+V` 原生快捷键录制、键入即搜与云同步稳定性加固。
