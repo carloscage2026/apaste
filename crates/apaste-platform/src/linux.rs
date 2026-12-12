@@ -1,9 +1,11 @@
 #![cfg(target_os = "linux")]
 
+use crate::codecs::encode_rgba_png;
 use crate::display::ActiveDisplayContext;
 use crate::error::{PlatformError, Result};
-use crate::{PasteOutcome, PastePayload, PermissionStatus};
+use crate::{PasteOutcome, PastePayload, PermissionStatus, PlatformBackend};
 use apaste_core::classifier::sha256_hex;
+use apaste_core::media::MediaStore;
 use apaste_core::model::{ClipboardSnapshot, SourceAppInfo};
 use std::borrow::Cow;
 use std::process::Command;
@@ -11,22 +13,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub struct LinuxPlatform {
+pub(crate) struct LinuxPlatform {
     last_written_hash: Arc<Mutex<Option<String>>>,
     write_clipboard_holder: Mutex<Option<arboard::Clipboard>>,
     watcher_stop: Arc<AtomicBool>,
 }
 
 impl LinuxPlatform {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             last_written_hash: Arc::new(Mutex::new(None)),
             write_clipboard_holder: Mutex::new(None),
             watcher_stop: Arc::new(AtomicBool::new(false)),
         }
     }
+}
 
-    pub fn permission_status(&self) -> PermissionStatus {
+impl PlatformBackend for LinuxPlatform {
+    fn permission_status(&self) -> PermissionStatus {
         let has_x11 =
             std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none();
         PermissionStatus {
@@ -35,22 +39,21 @@ impl LinuxPlatform {
         }
     }
 
-    pub fn request_accessibility_permission(&self) -> bool {
+    fn request_accessibility_permission(&self) -> bool {
         true
     }
 
-    pub fn capture_foreground_target(&self) -> Option<String> {
+    fn capture_foreground_target(&self) -> Option<String> {
         None
     }
 
-    pub fn active_display_context(&self) -> ActiveDisplayContext {
+    fn active_display_context(&self) -> ActiveDisplayContext {
         ActiveDisplayContext::default()
     }
 
-    pub fn activate_drawer_window(&self, _hwnd_hint: Option<isize>, _title_hint: &str) {}
-
-    pub fn start_clipboard_watcher(
+    fn start_clipboard_watcher(
         &self,
+        _media: Option<MediaStore>,
         on_snapshot: Arc<dyn Fn(ClipboardSnapshot) + Send + Sync + 'static>,
     ) -> Result<()> {
         self.watcher_stop.store(false, Ordering::Release);
@@ -97,11 +100,11 @@ impl LinuxPlatform {
         Ok(())
     }
 
-    pub fn stop_clipboard_watcher(&self) {
+    fn stop_clipboard_watcher(&self) {
         self.watcher_stop.store(true, Ordering::Release);
     }
 
-    pub fn write_clipboard(&self, payload: &PastePayload) -> Result<()> {
+    fn write_clipboard(&self, payload: &PastePayload) -> Result<()> {
         let mut guard = self
             .write_clipboard_holder
             .lock()
@@ -155,7 +158,7 @@ impl LinuxPlatform {
         Ok(())
     }
 
-    pub fn trigger_paste(&self, _target_hint: Option<&str>) -> PasteOutcome {
+    fn trigger_paste(&self, _target_hint: Option<&str>) -> PasteOutcome {
         if !self.permission_status().direct_paste_supported {
             return PasteOutcome::copied_only("Wayland direct paste unsupported; press Ctrl+V");
         }
@@ -202,12 +205,7 @@ fn read_linux_clipboard(cb: &mut arboard::Clipboard) -> Option<(ClipboardSnapsho
     if let Ok(img) = cb.get_image() {
         let raw = img.bytes.into_owned();
         let fp = rgba_fingerprint(img.width, img.height, &raw);
-        let rgba = image::RgbaImage::from_raw(img.width as u32, img.height as u32, raw)?;
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(rgba)
-            .write_to(&mut out, image::ImageFormat::Png)
-            .ok()?;
-        let png = out.into_inner();
+        let png = encode_rgba_png(img.width as u32, img.height as u32, raw)?;
         return Some((
             ClipboardSnapshot {
                 image_bytes: Some(png),

@@ -48,6 +48,15 @@ impl ScreenRect {
             && (self.width - other.width).abs() <= tol
             && (self.height - other.height).abs() <= tol
     }
+
+    pub fn scaled(&self, factor: f32) -> Self {
+        Self {
+            x: self.x * factor,
+            y: self.y * factor,
+            width: self.width * factor,
+            height: self.height * factor,
+        }
+    }
 }
 
 /// Platform display descriptor gathered from GPUI `cx.displays()`.
@@ -59,6 +68,12 @@ pub struct DisplayInfo {
     pub bounds: ScreenRect,
     pub visible_bounds: ScreenRect,
     pub scale_factor: f32,
+}
+
+impl DisplayInfo {
+    pub fn physical_bounds(&self) -> ScreenRect {
+        self.bounds.scaled(self.scale_factor)
+    }
 }
 
 /// OS-native monitor/cursor/foreground hint used to reconcile mixed-DPI displays.
@@ -180,48 +195,24 @@ pub fn match_native_display_hint(
             {
                 continue;
             }
-            let reconstructed = ScreenRect {
-                x: d.bounds.x * d.scale_factor,
-                y: d.bounds.y * d.scale_factor,
-                width: d.bounds.width * d.scale_factor,
-                height: d.bounds.height * d.scale_factor,
-            };
-            if reconstructed.approx_eq(&phys, GEOMETRY_TOLERANCE_PX) {
+            if d.physical_bounds().approx_eq(&phys, GEOMETRY_TOLERANCE_PX) {
                 return Some(d.index);
             }
         }
     }
 
     // 4. Physical point hit-test (exclusive then inclusive)
-    if let Some(pt) = hint.physical_point {
-        for exclusive in [true, false] {
-            for d in displays {
-                let phys = ScreenRect {
-                    x: d.bounds.x * d.scale_factor,
-                    y: d.bounds.y * d.scale_factor,
-                    width: d.bounds.width * d.scale_factor,
-                    height: d.bounds.height * d.scale_factor,
-                };
-                let hit = if exclusive {
-                    phys.contains_exclusive(pt)
-                } else {
-                    phys.contains_inclusive(pt)
-                };
-                if hit {
-                    return Some(d.index);
-                }
-            }
-        }
+    if let Some(pt) = hint.physical_point
+        && let Some(idx) = find_display_containing(displays, pt, DisplayInfo::physical_bounds)
+    {
+        return Some(idx);
     }
 
     // 5. Logical point hit-test (exclusive then inclusive)
-    if let Some(pt) = hint.point {
-        if let Some(d) = displays.iter().find(|d| d.bounds.contains_exclusive(pt)) {
-            return Some(d.index);
-        }
-        if let Some(d) = displays.iter().find(|d| d.bounds.contains_inclusive(pt)) {
-            return Some(d.index);
-        }
+    if let Some(pt) = hint.point
+        && let Some(idx) = find_display_containing(displays, pt, |d| d.bounds)
+    {
+        return Some(idx);
     }
 
     // 6. Logical bounds within ±8px
@@ -236,6 +227,18 @@ pub fn match_native_display_hint(
     // 7. Nearest logical center
     let ref_point = hint.point.or_else(|| hint.bounds.map(|b| b.center()))?;
     nearest_display(displays, ref_point).map(|d| d.index)
+}
+
+fn find_display_containing(
+    displays: &[DisplayInfo],
+    pt: ScreenPoint,
+    rect_of: impl Fn(&DisplayInfo) -> ScreenRect,
+) -> Option<usize> {
+    displays
+        .iter()
+        .find(|d| rect_of(d).contains_exclusive(pt))
+        .or_else(|| displays.iter().find(|d| rect_of(d).contains_inclusive(pt)))
+        .map(|d| d.index)
 }
 
 fn nearest_display(displays: &[DisplayInfo], pt: ScreenPoint) -> Option<&DisplayInfo> {
@@ -335,5 +338,31 @@ mod tests {
         assert_eq!(drawer.width, 1440.0);
         assert_eq!(drawer.height, 340.0);
         assert_eq!(drawer.y, 25.0 + 835.0 - 340.0);
+
+        // Mixed-DPI physical bounds match secondary 2x display.
+        let phys_hint = NativeDisplayHint {
+            scale_factor: Some(2.0),
+            physical_bounds: Some(ScreenRect {
+                x: -2880.0,
+                y: 0.0,
+                width: 2880.0,
+                height: 1800.0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(match_native_display_hint(&displays, &phys_hint), Some(1));
+
+        let ctx = ActiveDisplayContext {
+            foreground_window: Some(phys_hint),
+            cursor: None,
+        };
+        assert_eq!(
+            resolve_target_display_index(&displays, DisplayMode::ActiveWindow, None, &ctx),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_target_display_index(&displays, DisplayMode::Primary, None, &ctx),
+            Some(0)
+        );
     }
 }

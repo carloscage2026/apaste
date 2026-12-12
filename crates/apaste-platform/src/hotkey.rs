@@ -1,6 +1,9 @@
+use crate::PlatformService;
 use crate::error::{PlatformError, Result};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Logical hotkey identifiers owned by aPaste.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -8,6 +11,113 @@ use serde::{Deserialize, Serialize};
 pub enum HotkeyId {
     Drawer,
     PasteStack,
+}
+
+/// Registration status for both global shortcuts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotkeyRegistrationStatus {
+    pub drawer_ok: bool,
+    pub stack_ok: bool,
+}
+
+/// Main-thread global hotkey controller (wraps OS `GlobalHotKeyManager` which is `!Send` on Windows,
+/// with automatic fallback to `PlatformService`'s Windows `WH_KEYBOARD_LL` hook for `Win+*` shortcuts).
+pub struct HotkeyController {
+    manager: Option<GlobalHotKeyManager>,
+    registered: HashMap<HotkeyId, HotKey>,
+}
+
+impl HotkeyController {
+    pub fn new() -> Self {
+        Self {
+            manager: GlobalHotKeyManager::new().ok(),
+            registered: HashMap::new(),
+        }
+    }
+
+    pub fn sync_hotkeys(
+        &mut self,
+        platform: &PlatformService,
+        drawer_shortcut: &str,
+        stack_shortcut: &str,
+        paused: bool,
+    ) -> HotkeyRegistrationStatus {
+        self.unregister_all(platform);
+        if paused {
+            return HotkeyRegistrationStatus {
+                drawer_ok: true,
+                stack_ok: true,
+            };
+        }
+
+        let drawer_ok = self.register_single(platform, HotkeyId::Drawer, drawer_shortcut);
+        let same_shortcut = !drawer_shortcut.trim().is_empty()
+            && drawer_shortcut
+                .trim()
+                .eq_ignore_ascii_case(stack_shortcut.trim());
+        let stack_ok = if same_shortcut {
+            true
+        } else {
+            self.register_single(platform, HotkeyId::PasteStack, stack_shortcut)
+        };
+
+        HotkeyRegistrationStatus {
+            drawer_ok,
+            stack_ok,
+        }
+    }
+
+    fn register_single(&mut self, platform: &PlatformService, id: HotkeyId, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let Ok(spec) = HotkeySpec::parse(trimmed) else {
+            return false;
+        };
+
+        if let Ok(hotkey) = spec.to_global_hotkey()
+            && let Some(ref mgr) = self.manager
+            && mgr.register(hotkey).is_ok()
+        {
+            self.registered.insert(id, hotkey);
+            return true;
+        }
+
+        spec.hook_eligible() && platform.register_native_hotkey(id, &spec).is_ok()
+    }
+
+    pub fn unregister_all(&mut self, platform: &PlatformService) {
+        if let Some(ref mgr) = self.manager {
+            for (_, hk) in self.registered.drain() {
+                let _ = mgr.unregister(hk);
+            }
+        } else {
+            self.registered.clear();
+        }
+        platform.unregister_all_native_hotkeys();
+    }
+
+    pub fn poll_events(&self, platform: &PlatformService) -> Vec<HotkeyId> {
+        let mut fired = Vec::new();
+        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
+            if ev.state == HotKeyState::Pressed {
+                for (&logical_id, hk) in &self.registered {
+                    if hk.id() == ev.id {
+                        fired.push(logical_id);
+                    }
+                }
+            }
+        }
+        fired.extend(platform.drain_native_hotkey_events());
+        fired
+    }
+}
+
+impl Default for HotkeyController {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Parsed canonical shortcut specification.
@@ -59,8 +169,7 @@ impl HotkeySpec {
         let key = main_key
             .ok_or_else(|| PlatformError::Hotkey(format!("missing key in shortcut: {raw}")))?;
 
-        let is_fn_key = is_function_key(&key);
-        if !ctrl && !alt && !shift && !super_key && !is_fn_key {
+        if !ctrl && !alt && !shift && !super_key && !is_function_key(&key) {
             return Err(PlatformError::Hotkey(
                 "shortcut requires a modifier or function key".to_owned(),
             ));
@@ -77,11 +186,11 @@ impl HotkeySpec {
             parts.push("shift");
         }
         if super_key {
-            if cfg!(target_os = "macos") {
-                parts.push("cmd");
+            parts.push(if cfg!(target_os = "macos") {
+                "cmd"
             } else {
-                parts.push("win");
-            }
+                "win"
+            });
         }
         parts.push(&key);
         let canonical = parts.join("+");
@@ -144,38 +253,17 @@ pub fn format_shortcut_display(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    let is_macos = cfg!(target_os = "macos");
     let parts: Vec<String> = trimmed
         .split('+')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|tok| match tok.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => {
-                if cfg!(target_os = "macos") {
-                    "⌃".to_owned()
-                } else {
-                    "Ctrl".to_owned()
-                }
-            }
-            "alt" | "option" | "opt" => {
-                if cfg!(target_os = "macos") {
-                    "⌥".to_owned()
-                } else {
-                    "Alt".to_owned()
-                }
-            }
-            "shift" => {
-                if cfg!(target_os = "macos") {
-                    "⇧".to_owned()
-                } else {
-                    "Shift".to_owned()
-                }
-            }
+            "ctrl" | "control" => if is_macos { "⌃" } else { "Ctrl" }.to_owned(),
+            "alt" | "option" | "opt" => if is_macos { "⌥" } else { "Alt" }.to_owned(),
+            "shift" => if is_macos { "⇧" } else { "Shift" }.to_owned(),
             "cmd" | "command" | "meta" | "win" | "super" => {
-                if cfg!(target_os = "macos") {
-                    "⌘".to_owned()
-                } else {
-                    "Win".to_owned()
-                }
+                if is_macos { "⌘" } else { "Win" }.to_owned()
             }
             other => {
                 if other.len() == 1 || is_function_key(other) {
@@ -190,7 +278,7 @@ pub fn format_shortcut_display(raw: &str) -> String {
             }
         })
         .collect();
-    if cfg!(target_os = "macos") {
+    if is_macos {
         parts.join("")
     } else {
         parts.join("+")
@@ -221,56 +309,95 @@ pub fn is_function_key(key: &str) -> bool {
         .is_some_and(|n| (1..=24).contains(&n))
 }
 
+const GLOBAL_LETTER_CODES: [Code; 26] = [
+    Code::KeyA,
+    Code::KeyB,
+    Code::KeyC,
+    Code::KeyD,
+    Code::KeyE,
+    Code::KeyF,
+    Code::KeyG,
+    Code::KeyH,
+    Code::KeyI,
+    Code::KeyJ,
+    Code::KeyK,
+    Code::KeyL,
+    Code::KeyM,
+    Code::KeyN,
+    Code::KeyO,
+    Code::KeyP,
+    Code::KeyQ,
+    Code::KeyR,
+    Code::KeyS,
+    Code::KeyT,
+    Code::KeyU,
+    Code::KeyV,
+    Code::KeyW,
+    Code::KeyX,
+    Code::KeyY,
+    Code::KeyZ,
+];
+
+const GLOBAL_DIGIT_CODES: [Code; 10] = [
+    Code::Digit0,
+    Code::Digit1,
+    Code::Digit2,
+    Code::Digit3,
+    Code::Digit4,
+    Code::Digit5,
+    Code::Digit6,
+    Code::Digit7,
+    Code::Digit8,
+    Code::Digit9,
+];
+
+const GLOBAL_FN_CODES: [Code; 24] = [
+    Code::F1,
+    Code::F2,
+    Code::F3,
+    Code::F4,
+    Code::F5,
+    Code::F6,
+    Code::F7,
+    Code::F8,
+    Code::F9,
+    Code::F10,
+    Code::F11,
+    Code::F12,
+    Code::F13,
+    Code::F14,
+    Code::F15,
+    Code::F16,
+    Code::F17,
+    Code::F18,
+    Code::F19,
+    Code::F20,
+    Code::F21,
+    Code::F22,
+    Code::F23,
+    Code::F24,
+];
+
 fn key_to_global_code(key: &str) -> Option<Code> {
-    match key.to_ascii_lowercase().as_str() {
-        "a" => Some(Code::KeyA),
-        "b" => Some(Code::KeyB),
-        "c" => Some(Code::KeyC),
-        "d" => Some(Code::KeyD),
-        "e" => Some(Code::KeyE),
-        "f" => Some(Code::KeyF),
-        "g" => Some(Code::KeyG),
-        "h" => Some(Code::KeyH),
-        "i" => Some(Code::KeyI),
-        "j" => Some(Code::KeyJ),
-        "k" => Some(Code::KeyK),
-        "l" => Some(Code::KeyL),
-        "m" => Some(Code::KeyM),
-        "n" => Some(Code::KeyN),
-        "o" => Some(Code::KeyO),
-        "p" => Some(Code::KeyP),
-        "q" => Some(Code::KeyQ),
-        "r" => Some(Code::KeyR),
-        "s" => Some(Code::KeyS),
-        "t" => Some(Code::KeyT),
-        "u" => Some(Code::KeyU),
-        "v" => Some(Code::KeyV),
-        "w" => Some(Code::KeyW),
-        "x" => Some(Code::KeyX),
-        "y" => Some(Code::KeyY),
-        "z" => Some(Code::KeyZ),
-        "0" => Some(Code::Digit0),
-        "1" => Some(Code::Digit1),
-        "2" => Some(Code::Digit2),
-        "3" => Some(Code::Digit3),
-        "4" => Some(Code::Digit4),
-        "5" => Some(Code::Digit5),
-        "6" => Some(Code::Digit6),
-        "7" => Some(Code::Digit7),
-        "8" => Some(Code::Digit8),
-        "9" => Some(Code::Digit9),
-        "f1" => Some(Code::F1),
-        "f2" => Some(Code::F2),
-        "f3" => Some(Code::F3),
-        "f4" => Some(Code::F4),
-        "f5" => Some(Code::F5),
-        "f6" => Some(Code::F6),
-        "f7" => Some(Code::F7),
-        "f8" => Some(Code::F8),
-        "f9" => Some(Code::F9),
-        "f10" => Some(Code::F10),
-        "f11" => Some(Code::F11),
-        "f12" => Some(Code::F12),
+    let lower = key.to_ascii_lowercase();
+    if lower.len() == 1 {
+        let b = lower.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            return Some(GLOBAL_LETTER_CODES[(b - b'a') as usize]);
+        }
+        if b.is_ascii_digit() {
+            return Some(GLOBAL_DIGIT_CODES[(b - b'0') as usize]);
+        }
+    }
+    if let Some(n) = lower
+        .strip_prefix('f')
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=24).contains(n))
+    {
+        return Some(GLOBAL_FN_CODES[n - 1]);
+    }
+
+    match lower.as_str() {
         "space" => Some(Code::Space),
         "tab" => Some(Code::Tab),
         "enter" => Some(Code::Enter),
@@ -321,5 +448,19 @@ mod tests {
         let f9 = HotkeySpec::parse("F9").unwrap();
         assert_eq!(f9.canonical, "f9");
         assert!(HotkeySpec::parse("v").is_err());
+    }
+
+    #[test]
+    fn formats_shortcuts_and_checks_reserved() {
+        assert!(is_function_key("f1"));
+        assert!(is_function_key("F24"));
+        assert!(!is_function_key("F25"));
+        assert!(!is_function_key("F0"));
+        assert_eq!(format_shortcut_display(""), "");
+        if !cfg!(target_os = "macos") {
+            assert_eq!(format_shortcut_display("ctrl+shift+v"), "Ctrl+Shift+V");
+            assert!(is_reserved_shortcut("Alt+F4"));
+            assert!(!is_reserved_shortcut("Alt+Shift+V"));
+        }
     }
 }

@@ -131,84 +131,102 @@ pub fn build_captured_modifiers(
     }
 }
 
+const LETTER_W3C_CODES: [&str; 26] = [
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL",
+    "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+    "KeyY", "KeyZ",
+];
+
+const DIGIT_W3C_CODES: [&str; 10] = [
+    "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
+    "Digit9",
+];
+
+const FN_W3C_CODES: [&str; 24] = [
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
+    "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+];
+
+struct SpecialKey {
+    win32_vk: u16,
+    w3c_code: &'static str,
+    canonical: &'static str,
+    alias: Option<&'static str>,
+    hotkey_bindable: bool,
+}
+
+impl SpecialKey {
+    const fn bindable(win32_vk: u16, w3c_code: &'static str, canonical: &'static str) -> Self {
+        Self {
+            win32_vk,
+            w3c_code,
+            canonical,
+            alias: None,
+            hotkey_bindable: true,
+        }
+    }
+
+    const fn aliased(
+        win32_vk: u16,
+        w3c_code: &'static str,
+        canonical: &'static str,
+        alias: &'static str,
+    ) -> Self {
+        Self {
+            win32_vk,
+            w3c_code,
+            canonical,
+            alias: Some(alias),
+            hotkey_bindable: true,
+        }
+    }
+
+    const fn capture_only(win32_vk: u16, w3c_code: &'static str, canonical: &'static str) -> Self {
+        Self {
+            win32_vk,
+            w3c_code,
+            canonical,
+            alias: None,
+            hotkey_bindable: false,
+        }
+    }
+}
+
+const SPECIAL_KEYS: &[SpecialKey] = &[
+    SpecialKey::bindable(0x20, "Space", "space"),
+    SpecialKey::bindable(0x09, "Tab", "tab"),
+    SpecialKey::bindable(0x0D, "Enter", "enter"),
+    SpecialKey::capture_only(0x1B, "Escape", "escape"),
+    SpecialKey::bindable(0x08, "Backspace", "backspace"),
+    SpecialKey::bindable(0x2E, "Delete", "delete"),
+    SpecialKey::bindable(0x2D, "Insert", "insert"),
+    SpecialKey::bindable(0x24, "Home", "home"),
+    SpecialKey::bindable(0x23, "End", "end"),
+    SpecialKey::bindable(0x21, "PageUp", "pageup"),
+    SpecialKey::bindable(0x22, "PageDown", "pagedown"),
+    SpecialKey::bindable(0x26, "ArrowUp", "arrowup"),
+    SpecialKey::bindable(0x28, "ArrowDown", "arrowdown"),
+    SpecialKey::bindable(0x25, "ArrowLeft", "arrowleft"),
+    SpecialKey::bindable(0x27, "ArrowRight", "arrowright"),
+    SpecialKey::aliased(0xBD, "Minus", "-", "minus"),
+    SpecialKey::aliased(0xBB, "Equal", "=", "equal"),
+    SpecialKey::aliased(0xDB, "BracketLeft", "[", "bracketleft"),
+    SpecialKey::aliased(0xDD, "BracketRight", "]", "bracketright"),
+    SpecialKey::aliased(0xDC, "Backslash", "\\", "backslash"),
+    SpecialKey::aliased(0xBA, "Semicolon", ";", "semicolon"),
+    SpecialKey::aliased(0xDE, "Quote", "'", "quote"),
+    SpecialKey::aliased(0xC0, "Backquote", "`", "backquote"),
+    SpecialKey::aliased(0xBC, "Comma", ",", "comma"),
+    SpecialKey::aliased(0xBE, "Period", ".", "period"),
+    SpecialKey::aliased(0xBF, "Slash", "/", "slash"),
+];
+
 /// Map a Win32 virtual-key code (+ `extended` flag from `LLKHF_EXTENDED`) to a W3C physical `code`.
 pub fn win32_vk_to_w3c_code(vk: u32, extended: bool) -> Option<&'static str> {
     match vk {
-        0x41 => Some("KeyA"),
-        0x42 => Some("KeyB"),
-        0x43 => Some("KeyC"),
-        0x44 => Some("KeyD"),
-        0x45 => Some("KeyE"),
-        0x46 => Some("KeyF"),
-        0x47 => Some("KeyG"),
-        0x48 => Some("KeyH"),
-        0x49 => Some("KeyI"),
-        0x4A => Some("KeyJ"),
-        0x4B => Some("KeyK"),
-        0x4C => Some("KeyL"),
-        0x4D => Some("KeyM"),
-        0x4E => Some("KeyN"),
-        0x4F => Some("KeyO"),
-        0x50 => Some("KeyP"),
-        0x51 => Some("KeyQ"),
-        0x52 => Some("KeyR"),
-        0x53 => Some("KeyS"),
-        0x54 => Some("KeyT"),
-        0x55 => Some("KeyU"),
-        0x56 => Some("KeyV"),
-        0x57 => Some("KeyW"),
-        0x58 => Some("KeyX"),
-        0x59 => Some("KeyY"),
-        0x5A => Some("KeyZ"),
-        0x30 => Some("Digit0"),
-        0x31 => Some("Digit1"),
-        0x32 => Some("Digit2"),
-        0x33 => Some("Digit3"),
-        0x34 => Some("Digit4"),
-        0x35 => Some("Digit5"),
-        0x36 => Some("Digit6"),
-        0x37 => Some("Digit7"),
-        0x38 => Some("Digit8"),
-        0x39 => Some("Digit9"),
-        0x70 => Some("F1"),
-        0x71 => Some("F2"),
-        0x72 => Some("F3"),
-        0x73 => Some("F4"),
-        0x74 => Some("F5"),
-        0x75 => Some("F6"),
-        0x76 => Some("F7"),
-        0x77 => Some("F8"),
-        0x78 => Some("F9"),
-        0x79 => Some("F10"),
-        0x7A => Some("F11"),
-        0x7B => Some("F12"),
-        0x7C => Some("F13"),
-        0x7D => Some("F14"),
-        0x7E => Some("F15"),
-        0x7F => Some("F16"),
-        0x80 => Some("F17"),
-        0x81 => Some("F18"),
-        0x82 => Some("F19"),
-        0x83 => Some("F20"),
-        0x84 => Some("F21"),
-        0x85 => Some("F22"),
-        0x86 => Some("F23"),
-        0x87 => Some("F24"),
-        0x20 => Some("Space"),
-        0x09 => Some("Tab"),
-        0x0D => Some("Enter"),
-        0x1B => Some("Escape"),
-        0x08 => Some("Backspace"),
-        0x2E => Some("Delete"),
-        0x2D => Some("Insert"),
-        0x24 => Some("Home"),
-        0x23 => Some("End"),
-        0x21 => Some("PageUp"),
-        0x22 => Some("PageDown"),
-        0x26 => Some("ArrowUp"),
-        0x28 => Some("ArrowDown"),
-        0x25 => Some("ArrowLeft"),
-        0x27 => Some("ArrowRight"),
+        0x41..=0x5A => Some(LETTER_W3C_CODES[(vk - 0x41) as usize]),
+        0x30..=0x39 => Some(DIGIT_W3C_CODES[(vk - 0x30) as usize]),
+        0x70..=0x87 => Some(FN_W3C_CODES[(vk - 0x70) as usize]),
         0xA0 => Some("ShiftLeft"),
         0xA1 => Some("ShiftRight"),
         0xA2 => Some("ControlLeft"),
@@ -217,17 +235,6 @@ pub fn win32_vk_to_w3c_code(vk: u32, extended: bool) -> Option<&'static str> {
         0xA5 => Some("AltRight"),
         0x5B => Some("MetaLeft"),
         0x5C => Some("MetaRight"),
-        0xBD => Some("Minus"),
-        0xBB => Some("Equal"),
-        0xDB => Some("BracketLeft"),
-        0xDD => Some("BracketRight"),
-        0xDC => Some("Backslash"),
-        0xBA => Some("Semicolon"),
-        0xDE => Some("Quote"),
-        0xC0 => Some("Backquote"),
-        0xBC => Some("Comma"),
-        0xBE => Some("Period"),
-        0xBF => Some("Slash"),
         0x10 => Some(if extended { "ShiftRight" } else { "ShiftLeft" }),
         0x11 => Some(if extended {
             "ControlRight"
@@ -235,7 +242,12 @@ pub fn win32_vk_to_w3c_code(vk: u32, extended: bool) -> Option<&'static str> {
             "ControlLeft"
         }),
         0x12 => Some(if extended { "AltRight" } else { "AltLeft" }),
-        _ => None,
+        other => u16::try_from(other).ok().and_then(|vk16| {
+            SPECIAL_KEYS
+                .iter()
+                .find(|entry| entry.win32_vk == vk16)
+                .map(|entry| entry.w3c_code)
+        }),
     }
 }
 
@@ -251,58 +263,20 @@ pub fn key_name_to_win32_vk(key: &str) -> Option<u16> {
             return Some(u16::from(b));
         }
     }
-    match lower.as_str() {
-        "f1" => Some(0x70),
-        "f2" => Some(0x71),
-        "f3" => Some(0x72),
-        "f4" => Some(0x73),
-        "f5" => Some(0x74),
-        "f6" => Some(0x75),
-        "f7" => Some(0x76),
-        "f8" => Some(0x77),
-        "f9" => Some(0x78),
-        "f10" => Some(0x79),
-        "f11" => Some(0x7A),
-        "f12" => Some(0x7B),
-        "f13" => Some(0x7C),
-        "f14" => Some(0x7D),
-        "f15" => Some(0x7E),
-        "f16" => Some(0x7F),
-        "f17" => Some(0x80),
-        "f18" => Some(0x81),
-        "f19" => Some(0x82),
-        "f20" => Some(0x83),
-        "f21" => Some(0x84),
-        "f22" => Some(0x85),
-        "f23" => Some(0x86),
-        "f24" => Some(0x87),
-        "space" => Some(0x20),
-        "tab" => Some(0x09),
-        "enter" => Some(0x0D),
-        "backspace" => Some(0x08),
-        "delete" => Some(0x2E),
-        "insert" => Some(0x2D),
-        "home" => Some(0x24),
-        "end" => Some(0x23),
-        "pageup" => Some(0x21),
-        "pagedown" => Some(0x22),
-        "arrowup" => Some(0x26),
-        "arrowdown" => Some(0x28),
-        "arrowleft" => Some(0x25),
-        "arrowright" => Some(0x27),
-        "-" | "minus" => Some(0xBD),
-        "=" | "equal" => Some(0xBB),
-        "[" | "bracketleft" => Some(0xDB),
-        "]" | "bracketright" => Some(0xDD),
-        "\\" | "backslash" => Some(0xDC),
-        ";" | "semicolon" => Some(0xBA),
-        "'" | "quote" => Some(0xDE),
-        "`" | "backquote" => Some(0xC0),
-        "," | "comma" => Some(0xBC),
-        "." | "period" => Some(0xBE),
-        "/" | "slash" => Some(0xBF),
-        _ => None,
+    if let Some(n) = lower
+        .strip_prefix('f')
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|n| (1..=24).contains(n))
+    {
+        return Some(0x70 + (n - 1));
     }
+    SPECIAL_KEYS
+        .iter()
+        .find(|entry| {
+            entry.hotkey_bindable
+                && (entry.canonical == lower.as_str() || entry.alias == Some(lower.as_str()))
+        })
+        .map(|entry| entry.win32_vk)
 }
 
 /// Map a macOS `CGKeyCode` to a W3C physical `code`.
@@ -386,38 +360,17 @@ pub fn w3c_code_to_key_name(code: &str) -> Option<String> {
     {
         return Some(digit.to_owned());
     }
-    match code {
-        "Space" => Some("space".to_owned()),
-        "Tab" => Some("tab".to_owned()),
-        "Enter" => Some("enter".to_owned()),
-        "Escape" => Some("escape".to_owned()),
-        "Backspace" => Some("backspace".to_owned()),
-        "Delete" => Some("delete".to_owned()),
-        "Insert" => Some("insert".to_owned()),
-        "Home" => Some("home".to_owned()),
-        "End" => Some("end".to_owned()),
-        "PageUp" => Some("pageup".to_owned()),
-        "PageDown" => Some("pagedown".to_owned()),
-        "ArrowUp" => Some("arrowup".to_owned()),
-        "ArrowDown" => Some("arrowdown".to_owned()),
-        "ArrowLeft" => Some("arrowleft".to_owned()),
-        "ArrowRight" => Some("arrowright".to_owned()),
-        "Minus" => Some("-".to_owned()),
-        "Equal" => Some("=".to_owned()),
-        "BracketLeft" => Some("[".to_owned()),
-        "BracketRight" => Some("]".to_owned()),
-        "Backslash" => Some("\\".to_owned()),
-        "Semicolon" => Some(";".to_owned()),
-        "Quote" => Some("'".to_owned()),
-        "Backquote" => Some("`".to_owned()),
-        "Comma" => Some(",".to_owned()),
-        "Period" => Some(".".to_owned()),
-        "Slash" => Some("/".to_owned()),
-        other if other.starts_with('F') && other[1..].parse::<u8>().is_ok() => {
-            Some(other.to_ascii_lowercase())
-        }
-        _ => None,
+    if let Some(entry) = SPECIAL_KEYS.iter().find(|entry| entry.w3c_code == code) {
+        return Some(entry.canonical.to_owned());
     }
+    if code
+        .strip_prefix('F')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some()
+    {
+        return Some(code.to_ascii_lowercase());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -430,6 +383,52 @@ mod tests {
         assert_eq!(key_name_to_win32_vk("v"), Some(0x56));
         assert_eq!(macos_keycode_to_w3c_code(0x09), Some("KeyV"));
         assert_eq!(w3c_code_to_key_name("KeyV").as_deref(), Some("v"));
+        assert_eq!(key_name_to_win32_vk("escape"), None);
+        assert_eq!(win32_vk_to_w3c_code(0x1B, false), Some("Escape"));
+        assert_eq!(w3c_code_to_key_name("Escape").as_deref(), Some("escape"));
+    }
+
+    #[test]
+    fn win32_key_table_roundtrips_all_bindable_keys() {
+        for vk in 0x41u32..=0x5A {
+            let code = win32_vk_to_w3c_code(vk, false);
+            let name = code.and_then(w3c_code_to_key_name);
+            assert_eq!(
+                name.as_deref().and_then(key_name_to_win32_vk),
+                Some(vk as u16)
+            );
+        }
+        for vk in 0x30u32..=0x39 {
+            let code = win32_vk_to_w3c_code(vk, false);
+            let name = code.and_then(w3c_code_to_key_name);
+            assert_eq!(
+                name.as_deref().and_then(key_name_to_win32_vk),
+                Some(vk as u16)
+            );
+        }
+        for vk in 0x70u32..=0x87 {
+            let code = win32_vk_to_w3c_code(vk, false);
+            let name = code.and_then(w3c_code_to_key_name);
+            assert_eq!(
+                name.as_deref().and_then(key_name_to_win32_vk),
+                Some(vk as u16)
+            );
+        }
+        for entry in SPECIAL_KEYS {
+            assert_eq!(
+                win32_vk_to_w3c_code(u32::from(entry.win32_vk), false),
+                Some(entry.w3c_code)
+            );
+            assert_eq!(
+                w3c_code_to_key_name(entry.w3c_code).as_deref(),
+                Some(entry.canonical)
+            );
+            let expected_vk = entry.hotkey_bindable.then_some(entry.win32_vk);
+            assert_eq!(key_name_to_win32_vk(entry.canonical), expected_vk);
+            if let Some(alias) = entry.alias {
+                assert_eq!(key_name_to_win32_vk(alias), expected_vk);
+            }
+        }
     }
 
     #[test]

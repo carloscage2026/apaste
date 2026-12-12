@@ -79,22 +79,18 @@ impl TrayController {
         let id_quit = quit_item.id().clone();
 
         let menu = Menu::new();
-        menu.append(&show_item)
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        menu.append(&monitoring_item)
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        menu.append(&paste_stack_item)
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        menu.append(&sync_now_item)
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        menu.append(&settings_item)
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        menu.append(&updates_item)
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
-        menu.append(&quit_item)
-            .map_err(|e| PlatformError::Tray(e.to_string()))?;
+        let separator = PredefinedMenuItem::separator();
+        menu.append_items(&[
+            &show_item,
+            &monitoring_item,
+            &paste_stack_item,
+            &sync_now_item,
+            &settings_item,
+            &updates_item,
+            &separator,
+            &quit_item,
+        ])
+        .map_err(|e| PlatformError::Tray(e.to_string()))?;
 
         let tray = TrayIconBuilder::new()
             .with_icon(icon)

@@ -14,16 +14,23 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+pub use crate::hotkey::{HotkeyController, HotkeyRegistrationStatus};
+
 use crate::display::{ActiveDisplayContext, NativeDisplayHint};
-use crate::error::Result;
+use crate::error::{PlatformError, Result};
 use crate::hotkey::{HotkeyId, HotkeySpec};
 use crate::keycodes::CapturedKeyEvent;
 use apaste_core::media::MediaStore;
 use apaste_core::model::{ClipItem, ClipType, ClipboardSnapshot};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
+
+#[cfg(target_os = "windows")]
+type ActiveBackend = windows::WindowsPlatform;
+#[cfg(target_os = "macos")]
+type ActiveBackend = macos::MacosPlatform;
+#[cfg(target_os = "linux")]
+type ActiveBackend = linux::LinuxPlatform;
 
 /// Accessibility & direct paste capabilities on the current host OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,140 +129,74 @@ pub fn build_paste_payload(
     }
 }
 
-/// Registration status for both global shortcuts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HotkeyRegistrationStatus {
-    pub drawer_ok: bool,
-    pub stack_ok: bool,
-}
+/// Internal OS backend contract implemented by `windows`, `macos`, and `linux` modules.
+///
+/// Optional OS-specific capabilities default to safe no-ops so `PlatformService` stays
+/// free of scattered `#[cfg(target_os = ...)]` branches while preserving static dispatch.
+pub(crate) trait PlatformBackend: Send + Sync {
+    fn permission_status(&self) -> PermissionStatus;
+    fn request_accessibility_permission(&self) -> bool;
+    fn capture_foreground_target(&self) -> Option<String>;
+    fn active_display_context(&self) -> ActiveDisplayContext;
+    fn start_clipboard_watcher(
+        &self,
+        media: Option<MediaStore>,
+        on_snapshot: Arc<dyn Fn(ClipboardSnapshot) + Send + Sync + 'static>,
+    ) -> Result<()>;
+    fn stop_clipboard_watcher(&self);
+    fn write_clipboard(&self, payload: &PastePayload) -> Result<()>;
+    fn trigger_paste(&self, target_hint: Option<&str>) -> PasteOutcome;
 
-/// Main-thread global hotkey controller (wraps OS `GlobalHotKeyManager` which is `!Send` on Windows,
-/// with automatic fallback to `PlatformService`'s Windows `WH_KEYBOARD_LL` hook for `Win+*` shortcuts).
-pub struct HotkeyController {
-    manager: Option<GlobalHotKeyManager>,
-    registered: HashMap<HotkeyId, global_hotkey::hotkey::HotKey>,
-}
-
-impl HotkeyController {
-    pub fn new() -> Self {
-        Self {
-            manager: GlobalHotKeyManager::new().ok(),
-            registered: HashMap::new(),
-        }
+    fn list_native_displays(&self) -> Vec<NativeDisplayHint> {
+        Vec::new()
     }
 
-    pub fn sync_hotkeys(
-        &mut self,
-        platform: &PlatformService,
-        drawer_shortcut: &str,
-        stack_shortcut: &str,
-        paused: bool,
-    ) -> HotkeyRegistrationStatus {
-        self.unregister_all(platform);
-        if paused {
-            return HotkeyRegistrationStatus {
-                drawer_ok: true,
-                stack_ok: true,
-            };
-        }
+    fn activate_drawer_window(&self, _hwnd_hint: Option<isize>, _title_hint: &str) {}
 
-        let drawer_ok = self.register_single(platform, HotkeyId::Drawer, drawer_shortcut);
-        let same_shortcut = !drawer_shortcut.trim().is_empty()
-            && drawer_shortcut
-                .trim()
-                .eq_ignore_ascii_case(stack_shortcut.trim());
-        let stack_ok = if same_shortcut {
-            true
-        } else {
-            self.register_single(platform, HotkeyId::PasteStack, stack_shortcut)
-        };
+    fn hide_window_immediately(&self, _hwnd: isize) {}
 
-        HotkeyRegistrationStatus {
-            drawer_ok,
-            stack_ok,
-        }
+    fn apply_window_icon(&self, _hwnd: isize) {}
+
+    fn start_outside_click_monitor(&self, _drawer_hwnd: Option<isize>) {}
+
+    fn stop_outside_click_monitor(&self) {}
+
+    fn take_outside_click_dismiss(&self) -> bool {
+        false
     }
 
-    fn register_single(&mut self, platform: &PlatformService, id: HotkeyId, raw: &str) -> bool {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return true;
-        }
-        let Ok(spec) = HotkeySpec::parse(trimmed) else {
-            return false;
-        };
-
-        if let Ok(hotkey) = spec.to_global_hotkey()
-            && let Some(ref mgr) = self.manager
-            && mgr.register(hotkey).is_ok()
-        {
-            self.registered.insert(id, hotkey);
-            return true;
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            spec.hook_eligible() && platform.register_native_hotkey(id, &spec).is_ok()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = platform;
-            false
-        }
+    fn start_shortcut_capture(&self) -> Result<bool> {
+        Ok(false)
     }
 
-    pub fn unregister_all(&mut self, platform: &PlatformService) {
-        if let Some(ref mgr) = self.manager {
-            for (_, hk) in self.registered.drain() {
-                let _ = mgr.unregister(hk);
-            }
-        } else {
-            self.registered.clear();
-        }
-        platform.unregister_all_native_hotkeys();
+    fn stop_shortcut_capture(&self) {}
+
+    fn drain_captured_keys(&self) -> Vec<CapturedKeyEvent> {
+        Vec::new()
     }
 
-    pub fn poll_events(&self, platform: &PlatformService) -> Vec<HotkeyId> {
-        let mut fired = Vec::new();
-        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.state == HotKeyState::Pressed {
-                for (&logical_id, hk) in &self.registered {
-                    if hk.id() == ev.id {
-                        fired.push(logical_id);
-                    }
-                }
-            }
-        }
-        fired.extend(platform.drain_native_hotkey_events());
-        fired
+    fn register_native_hotkey(&self, _id: HotkeyId, _spec: &HotkeySpec) -> Result<()> {
+        Err(PlatformError::Unsupported(
+            "native hotkey hook is not supported on this platform".to_owned(),
+        ))
     }
-}
 
-impl Default for HotkeyController {
-    fn default() -> Self {
-        Self::new()
+    fn unregister_all_native_hotkeys(&self) {}
+
+    fn drain_native_hotkey_events(&self) -> Vec<HotkeyId> {
+        Vec::new()
     }
 }
 
 /// Thread-safe (`Send + Sync`) cross-platform runtime facade.
 pub struct PlatformService {
-    #[cfg(target_os = "windows")]
-    inner: windows::WindowsPlatform,
-    #[cfg(target_os = "macos")]
-    inner: macos::MacosPlatform,
-    #[cfg(target_os = "linux")]
-    inner: linux::LinuxPlatform,
+    inner: ActiveBackend,
 }
 
 impl PlatformService {
     pub fn new() -> Self {
         Self {
-            #[cfg(target_os = "windows")]
-            inner: windows::WindowsPlatform::new(),
-            #[cfg(target_os = "macos")]
-            inner: macos::MacosPlatform::new(),
-            #[cfg(target_os = "linux")]
-            inner: linux::LinuxPlatform::new(),
+            inner: ActiveBackend::new(),
         }
     }
 
@@ -276,94 +217,51 @@ impl PlatformService {
     }
 
     pub fn list_native_displays(&self) -> Vec<NativeDisplayHint> {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.list_native_displays()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Vec::new()
-        }
+        self.inner.list_native_displays()
     }
 
     pub fn activate_drawer_window(&self, hwnd_hint: Option<isize>, title_hint: &str) {
         self.inner.activate_drawer_window(hwnd_hint, title_hint);
     }
 
-    pub fn hide_window_immediately(&self, #[allow(unused_variables)] hwnd: isize) {
-        #[cfg(target_os = "windows")]
+    pub fn hide_window_immediately(&self, hwnd: isize) {
         self.inner.hide_window_immediately(hwnd);
     }
 
-    pub fn apply_window_icon(&self, #[allow(unused_variables)] hwnd: isize) {
-        #[cfg(target_os = "windows")]
+    pub fn apply_window_icon(&self, hwnd: isize) {
         self.inner.apply_window_icon(hwnd);
     }
 
-    pub fn start_outside_click_monitor(
-        &self,
-        #[allow(unused_variables)] drawer_hwnd: Option<isize>,
-    ) {
-        #[cfg(target_os = "windows")]
+    pub fn start_outside_click_monitor(&self, drawer_hwnd: Option<isize>) {
         self.inner.start_outside_click_monitor(drawer_hwnd);
     }
 
     pub fn stop_outside_click_monitor(&self) {
-        #[cfg(target_os = "windows")]
         self.inner.stop_outside_click_monitor();
     }
 
     pub fn take_outside_click_dismiss(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.take_outside_click_dismiss()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        self.inner.take_outside_click_dismiss()
     }
 
     pub fn start_shortcut_capture(&self) -> Result<bool> {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.start_shortcut_capture()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Ok(false)
-        }
+        self.inner.start_shortcut_capture()
     }
 
     pub fn stop_shortcut_capture(&self) {
-        #[cfg(target_os = "windows")]
         self.inner.stop_shortcut_capture();
     }
 
     pub fn drain_captured_keys(&self) -> Vec<CapturedKeyEvent> {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.drain_captured_keys()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Vec::new()
-        }
+        self.inner.drain_captured_keys()
     }
 
     pub fn start_clipboard_watcher(
         &self,
-        #[allow(unused_variables)] media: Option<MediaStore>,
+        media: Option<MediaStore>,
         on_snapshot: Arc<dyn Fn(ClipboardSnapshot) + Send + Sync + 'static>,
     ) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            self.inner.start_clipboard_watcher(media, on_snapshot)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.inner.start_clipboard_watcher(on_snapshot)
-        }
+        self.inner.start_clipboard_watcher(media, on_snapshot)
     }
 
     pub fn stop_clipboard_watcher(&self) {
@@ -378,28 +276,16 @@ impl PlatformService {
         self.inner.trigger_paste(target_hint)
     }
 
-    #[cfg(target_os = "windows")]
     pub fn register_native_hotkey(&self, id: HotkeyId, spec: &HotkeySpec) -> Result<()> {
         self.inner.register_native_hotkey(id, spec)
     }
 
     pub fn unregister_all_native_hotkeys(&self) {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.unregister_native_hotkey(HotkeyId::Drawer);
-            self.inner.unregister_native_hotkey(HotkeyId::PasteStack);
-        }
+        self.inner.unregister_all_native_hotkeys();
     }
 
     pub fn drain_native_hotkey_events(&self) -> Vec<HotkeyId> {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.drain_native_hotkey_events()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Vec::new()
-        }
+        self.inner.drain_native_hotkey_events()
     }
 }
 
@@ -425,6 +311,33 @@ mod tests {
     use apaste_core::model::ClipMetadata;
     use std::io::Cursor;
 
+    fn test_clip(item_type: ClipType) -> ClipItem {
+        ClipItem {
+            id: "clip1".to_owned(),
+            content_hash: "test_hash".to_owned(),
+            item_type,
+            title: "Title".to_owned(),
+            custom_title: None,
+            plain_text: Some("Plain".to_owned()),
+            rich_content: None,
+            blob_path: None,
+            thumb_path: None,
+            metadata: ClipMetadata::default(),
+            source_app_id: None,
+            source_app_name: None,
+            source_app_icon: None,
+            source_accent: None,
+            is_pinned: false,
+            use_count: 0,
+            created_at: 0,
+            captured_at: 0,
+            updated_at: 0,
+            last_used_at: None,
+            deleted_at: None,
+            pinboard_ids: Vec::new(),
+        }
+    }
+
     #[test]
     fn build_paste_payload_keeps_image_even_in_plain_text_mode() {
         let dir = std::env::temp_dir().join(format!(
@@ -443,33 +356,37 @@ mod tests {
             .save_image_and_thumb(png.get_ref(), "test_img_hash")
             .unwrap();
 
-        let clip = ClipItem {
-            id: "img1".to_owned(),
-            content_hash: "test_img_hash".to_owned(),
-            item_type: ClipType::Image,
-            title: "Image 2x2".to_owned(),
-            custom_title: None,
-            plain_text: Some("Image 2x2".to_owned()),
-            rich_content: None,
-            blob_path: Some(stored.blob_rel_path),
-            thumb_path: Some(stored.thumb_rel_path),
-            metadata: ClipMetadata::default(),
-            source_app_id: None,
-            source_app_name: None,
-            source_app_icon: None,
-            source_accent: None,
-            is_pinned: false,
-            use_count: 0,
-            created_at: 0,
-            captured_at: 0,
-            updated_at: 0,
-            last_used_at: None,
-            deleted_at: None,
-            pinboard_ids: Vec::new(),
-        };
+        let mut clip = test_clip(ClipType::Image);
+        clip.title = "Image 2x2".to_owned();
+        clip.plain_text = Some("Image 2x2".to_owned());
+        clip.blob_path = Some(stored.blob_rel_path);
+        clip.thumb_path = Some(stored.thumb_rel_path);
 
         let payload = build_paste_payload(&clip, &media, true);
         assert!(matches!(payload, Some(PastePayload::ImagePng(bytes)) if !bytes.is_empty()));
+
+        let mut rich = test_clip(ClipType::RichText);
+        rich.rich_content = Some("<b>Plain</b>".to_owned());
+        assert!(matches!(
+            build_paste_payload(&rich, &media, false),
+            Some(PastePayload::RichText { plain, html }) if plain == "Plain" && html == "<b>Plain</b>"
+        ));
+        assert!(matches!(
+            build_paste_payload(&rich, &media, true),
+            Some(PastePayload::Text(t)) if t == "Plain"
+        ));
+
+        let mut files = test_clip(ClipType::File);
+        files.metadata.file_paths = Some(vec!["/a.txt".to_owned(), "/b.txt".to_owned()]);
+        assert!(matches!(
+            build_paste_payload(&files, &media, false),
+            Some(PastePayload::Files(paths)) if paths == vec!["/a.txt", "/b.txt"]
+        ));
+        assert!(matches!(
+            build_paste_payload(&files, &media, true),
+            Some(PastePayload::Text(t)) if t == "/a.txt\n/b.txt"
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
