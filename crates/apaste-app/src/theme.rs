@@ -89,28 +89,33 @@ impl ApasteColors {
     }
 }
 
-/// Apply `ThemePreference` to `gpui_kit::component::Theme`.
-pub fn apply_theme_preference(pref: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
-    let mode = match pref {
+fn resolve_theme_mode(pref: ThemePreference, system_appearance: WindowAppearance) -> ThemeMode {
+    match pref {
         ThemePreference::Light => ThemeMode::Light,
         ThemePreference::Dark => ThemeMode::Dark,
-        ThemePreference::System => {
-            let appearance = window
-                .as_ref()
-                .map(|w| w.appearance())
-                .unwrap_or_else(|| cx.window_appearance());
-            match appearance {
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
-                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
-            }
-        }
-    };
+        ThemePreference::System => match system_appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+        },
+    }
+}
+
+/// Apply `ThemePreference` to `gpui_kit::component::Theme`.
+pub fn apply_theme_preference(pref: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
+    let appearance = window
+        .as_ref()
+        .map(|w| w.appearance())
+        .unwrap_or_else(|| cx.window_appearance());
+    let mode = resolve_theme_mode(pref, appearance);
     Theme::change(mode, window, cx);
 }
 
 /// Parse `#RRGGBB` / `#RGB` data color strings (color swatches, app accents, pinboard dots).
 pub fn parse_hex_color(hex: &str) -> Option<Hsla> {
     let clean = hex.trim().strip_prefix('#')?;
+    if !clean.is_ascii() {
+        return None;
+    }
     let val = match clean.len() {
         3 => {
             let r = u32::from_str_radix(&clean[0..1], 16).ok()? * 17;
@@ -122,4 +127,50 @@ pub fn parse_hex_color(hex: &str) -> Option<Hsla> {
         _ => return None,
     };
     Some(rgb(val).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_short_and_long_hex_and_rejects_malformed_or_non_ascii() {
+        assert_eq!(parse_hex_color("#2563EB"), Some(rgb(0x2563EB).into()));
+        assert_eq!(parse_hex_color("  #f0a  "), Some(rgb(0xFF00AA).into()));
+        assert_eq!(parse_hex_color("2563EB"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#GGGGGG"), None);
+        // 3-byte UTF-8 character after `#` must never panic on byte slicing.
+        assert_eq!(parse_hex_color("#中"), None);
+    }
+
+    #[test]
+    fn pinboard_palette_contains_valid_hex_colors() {
+        for hex in PINBOARD_COLOR_PALETTE {
+            assert!(
+                parse_hex_color(hex).is_some(),
+                "invalid palette color {hex}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_theme_mode_from_preference_and_system_appearance() {
+        assert_eq!(
+            resolve_theme_mode(ThemePreference::Light, WindowAppearance::Dark),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(ThemePreference::Dark, WindowAppearance::Light),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme_mode(ThemePreference::System, WindowAppearance::VibrantDark),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme_mode(ThemePreference::System, WindowAppearance::VibrantLight),
+            ThemeMode::Light
+        );
+    }
 }

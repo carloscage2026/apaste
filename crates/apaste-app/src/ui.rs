@@ -11,26 +11,23 @@ pub fn pill_chip(
     count: Option<u64>,
     colors: &ApasteColors,
 ) -> Stateful<Div> {
-    let bg = if selected {
-        colors.primary
+    let (bg, border, fg, count_fg) = if selected {
+        (
+            colors.primary,
+            colors.primary,
+            colors.primary_foreground,
+            colors.primary_foreground.opacity(0.8),
+        )
     } else {
-        colors.secondary
+        (
+            colors.secondary,
+            colors.border,
+            colors.secondary_foreground,
+            colors.muted_foreground,
+        )
     };
-    let border = if selected {
-        colors.primary
-    } else {
-        colors.border
-    };
-    let fg = if selected {
-        colors.primary_foreground
-    } else {
-        colors.secondary_foreground
-    };
-    let count_fg = if selected {
-        colors.primary_foreground.opacity(0.8)
-    } else {
-        colors.muted_foreground
-    };
+    let hover_bg = colors.accent;
+    let hover_fg = colors.accent_foreground;
 
     let mut el = div()
         .id(id)
@@ -52,7 +49,7 @@ pub fn pill_chip(
             if selected {
                 s.opacity(0.92)
             } else {
-                s.bg(colors.accent).text_color(colors.accent_foreground)
+                s.bg(hover_bg).text_color(hover_fg)
             }
         });
 
@@ -66,7 +63,7 @@ pub fn pill_chip(
     el
 }
 
-/// Compact pill badge (`default`, `primary`, `muted`, `danger`).
+/// Compact pill badge (`default`, `primary`, `muted`, `danger`, `keycap`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeKind {
     Default,
@@ -76,58 +73,69 @@ pub enum BadgeKind {
     Keycap,
 }
 
-pub fn badge_el(label: impl Into<SharedString>, kind: BadgeKind, colors: &ApasteColors) -> Div {
-    match kind {
-        BadgeKind::Keycap => div()
-            .px(px(6.))
-            .py(px(2.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.surface_elevated)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.muted_foreground)
-            .child(label.into()),
-        BadgeKind::Default => div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded_full()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.secondary)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.secondary_foreground)
-            .child(label.into()),
-        BadgeKind::Primary => div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded_full()
-            .bg(colors.primary)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.primary_foreground)
-            .child(label.into()),
-        BadgeKind::Muted => div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded_full()
-            .bg(colors.muted)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.muted_foreground)
-            .child(label.into()),
-        BadgeKind::Danger => div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded_full()
-            .bg(colors.danger)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(colors.danger_foreground)
-            .child(label.into()),
+struct BadgeStyle {
+    pad_x: f32,
+    pill: bool,
+    bg: Hsla,
+    fg: Hsla,
+    border: Option<Hsla>,
+}
+
+impl BadgeKind {
+    fn style(self, colors: &ApasteColors) -> BadgeStyle {
+        match self {
+            Self::Keycap => BadgeStyle {
+                pad_x: 6.,
+                pill: false,
+                bg: colors.surface_elevated,
+                fg: colors.muted_foreground,
+                border: Some(colors.border),
+            },
+            Self::Default => BadgeStyle {
+                pad_x: 8.,
+                pill: true,
+                bg: colors.secondary,
+                fg: colors.secondary_foreground,
+                border: Some(colors.border),
+            },
+            Self::Primary => BadgeStyle {
+                pad_x: 8.,
+                pill: true,
+                bg: colors.primary,
+                fg: colors.primary_foreground,
+                border: None,
+            },
+            Self::Muted => BadgeStyle {
+                pad_x: 8.,
+                pill: true,
+                bg: colors.muted,
+                fg: colors.muted_foreground,
+                border: None,
+            },
+            Self::Danger => BadgeStyle {
+                pad_x: 8.,
+                pill: true,
+                bg: colors.danger,
+                fg: colors.danger_foreground,
+                border: None,
+            },
+        }
     }
+}
+
+pub fn badge_el(label: impl Into<SharedString>, kind: BadgeKind, colors: &ApasteColors) -> Div {
+    let style = kind.style(colors);
+    div()
+        .px(px(style.pad_x))
+        .py(px(2.))
+        .when(style.pill, |d| d.rounded_full())
+        .when(!style.pill, |d| d.rounded(px(6.)))
+        .when_some(style.border, |d, border| d.border_1().border_color(border))
+        .bg(style.bg)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(style.fg)
+        .child(label.into())
 }
 
 /// Semantic button matching aPaste's 4 variants (`primary`, `secondary`, `ghost`, `danger`).
@@ -139,6 +147,44 @@ pub enum ButtonKind {
     Danger,
 }
 
+struct ButtonStyle {
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+    hover_bg: Hsla,
+}
+
+impl ButtonKind {
+    fn style(self, colors: &ApasteColors) -> ButtonStyle {
+        match self {
+            Self::Primary => ButtonStyle {
+                bg: colors.primary,
+                fg: colors.primary_foreground,
+                border: colors.primary,
+                hover_bg: colors.primary.opacity(0.9),
+            },
+            Self::Secondary => ButtonStyle {
+                bg: colors.secondary,
+                fg: colors.secondary_foreground,
+                border: colors.border,
+                hover_bg: colors.accent,
+            },
+            Self::Ghost => ButtonStyle {
+                bg: gpui_kit::transparent_black(),
+                fg: colors.foreground,
+                border: gpui_kit::transparent_black(),
+                hover_bg: colors.accent,
+            },
+            Self::Danger => ButtonStyle {
+                bg: colors.danger,
+                fg: colors.danger_foreground,
+                border: colors.danger,
+                hover_bg: colors.danger.opacity(0.9),
+            },
+        }
+    }
+}
+
 pub fn action_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -146,32 +192,7 @@ pub fn action_button(
     disabled: bool,
     colors: &ApasteColors,
 ) -> Stateful<Div> {
-    let (bg, fg, border, hover_bg) = match kind {
-        ButtonKind::Primary => (
-            colors.primary,
-            colors.primary_foreground,
-            colors.primary,
-            colors.primary.opacity(0.9),
-        ),
-        ButtonKind::Secondary => (
-            colors.secondary,
-            colors.secondary_foreground,
-            colors.border,
-            colors.accent,
-        ),
-        ButtonKind::Ghost => (
-            gpui_kit::transparent_black(),
-            colors.foreground,
-            gpui_kit::transparent_black(),
-            colors.accent,
-        ),
-        ButtonKind::Danger => (
-            colors.danger,
-            colors.danger_foreground,
-            colors.danger,
-            colors.danger.opacity(0.9),
-        ),
-    };
+    let style = kind.style(colors);
 
     div()
         .id(id)
@@ -179,9 +200,9 @@ pub fn action_button(
         .px(px(10.))
         .rounded(px(6.))
         .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_color(fg)
+        .border_color(style.border)
+        .bg(style.bg)
+        .text_color(style.fg)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .flex()
@@ -190,7 +211,7 @@ pub fn action_button(
         .justify_center()
         .gap(px(6.))
         .when(!disabled, |d| {
-            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+            d.cursor_pointer().hover(move |s| s.bg(style.hover_bg))
         })
         .when(disabled, |d| d.opacity(0.5))
         .child(label.into())
@@ -257,15 +278,10 @@ pub fn toggle_switch_row(
     checked: bool,
     colors: &ApasteColors,
 ) -> Stateful<Div> {
-    let track_bg = if checked {
-        colors.primary
+    let (track_bg, thumb_bg) = if checked {
+        (colors.primary, colors.primary_foreground)
     } else {
-        colors.muted
-    };
-    let thumb_bg = if checked {
-        colors.primary_foreground
-    } else {
-        colors.surface
+        (colors.muted, colors.surface)
     };
 
     let mut label_col = div().flex().flex_col().flex_1().gap(px(2.)).child(

@@ -1,20 +1,24 @@
+mod events;
+
 use crate::store::{AppStore, SettingsTab};
 use crate::theme::apply_theme_preference;
 use crate::views::drawer::{DrawerCallbacks, DrawerView};
 use crate::views::settings::SettingsView;
+use apaste_core::model::DisplayMode;
 use apaste_platform::display::{
-    DisplayInfo, GEOMETRY_TOLERANCE_PX, NativeDisplayHint, ScreenRect, compute_drawer_bounds,
-    fallback_drawer_bounds, resolve_target_display_index,
+    ActiveDisplayContext, DisplayInfo, GEOMETRY_TOLERANCE_PX, NativeDisplayHint, ScreenRect,
+    compute_drawer_bounds, fallback_drawer_bounds, resolve_target_display_index,
 };
-use apaste_platform::hotkey::HotkeyId;
-use apaste_platform::tray::{TrayAction, TrayController, TrayLabels};
+use apaste_platform::tray::TrayController;
 use gpui_kit::*;
 use rust_i18n::t;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+#[cfg(target_os = "windows")]
 use std::time::Duration;
 
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+const SETTINGS_WINDOW_WIDTH: f32 = 660.;
+const SETTINGS_WINDOW_HEIGHT: f32 = 540.;
 
 #[cfg(target_os = "windows")]
 fn extract_native_hwnd(window: &Window) -> Option<isize> {
@@ -70,15 +74,40 @@ fn enrich_display_infos(
         .collect()
 }
 
+fn resolve_drawer_placement(
+    gpui_displays: &[Rc<dyn PlatformDisplay>],
+    native_displays: &[NativeDisplayHint],
+    display_mode: DisplayMode,
+    tray_bounds: Option<ScreenRect>,
+    display_ctx: &ActiveDisplayContext,
+) -> (Option<DisplayId>, Bounds<Pixels>) {
+    let display_infos = enrich_display_infos(gpui_displays, native_displays);
+    let target_idx =
+        resolve_target_display_index(&display_infos, display_mode, tray_bounds, display_ctx);
+    let (display_id, drawer_rect) = match target_idx {
+        Some(idx) => {
+            let d_id = gpui_displays.get(idx).map(|d| d.id());
+            let rect = compute_drawer_bounds(display_infos[idx].visible_bounds);
+            (d_id, rect)
+        }
+        None => (None, fallback_drawer_bounds()),
+    };
+    let bounds = Bounds::new(
+        point(px(drawer_rect.x), px(drawer_rect.y)),
+        size(px(drawer_rect.width), px(drawer_rect.height)),
+    );
+    (display_id, bounds)
+}
+
 /// Coordinates Drawer & Settings GPUI windows, system tray, and global hotkey/outside-click pumps.
 #[derive(Clone)]
 pub struct WindowCoordinator {
-    store: Entity<AppStore>,
+    pub(super) store: Entity<AppStore>,
     drawer_handle: Rc<RefCell<Option<AnyWindowHandle>>>,
     drawer_hwnd: Rc<RefCell<Option<isize>>>,
     drawer_gen: Rc<Cell<u64>>,
     settings_handle: Rc<RefCell<Option<AnyWindowHandle>>>,
-    tray: Rc<RefCell<Option<TrayController>>>,
+    pub(super) tray: Rc<RefCell<Option<TrayController>>>,
 }
 
 impl WindowCoordinator {
@@ -91,135 +120,6 @@ impl WindowCoordinator {
             settings_handle: Rc::new(RefCell::new(None)),
             tray: Rc::new(RefCell::new(None)),
         }
-    }
-
-    pub fn install_tray(&self, cx: &App) {
-        let labels = TrayLabels {
-            tooltip: t!("tray.tooltip").into_owned(),
-            show_window: t!("tray.showWindow").into_owned(),
-            pause_monitoring: t!("tray.pauseMonitoring").into_owned(),
-            resume_monitoring: t!("tray.resumeMonitoring").into_owned(),
-            paste_stack: t!("drawer.pasteStackToggle").into_owned(),
-            sync_now: t!("tray.syncNow").into_owned(),
-            settings: t!("common.settings").into_owned(),
-            check_updates: t!("settings.checkUpdates").into_owned(),
-            quit: t!("common.quit").into_owned(),
-        };
-        let stack_on = self.store.read(cx).paste_stack().enabled;
-        let sync_on = self.store.read(cx).s3_config().enabled;
-        let paused = self.store.read(cx).is_monitoring_paused();
-        if let Ok(controller) =
-            TrayController::new(TRAY_ICON_PNG, &labels, stack_on, sync_on, paused)
-        {
-            *self.tray.borrow_mut() = Some(controller);
-        }
-    }
-
-    /// Start background UI-thread event pumps (hotkeys 40ms, tray 40ms, revision/outside-click 40ms).
-    pub fn start_event_loops(&self, cx: &mut App) {
-        let coord = self.clone();
-        cx.spawn(async move |cx| {
-            let mut ticks = 0u64;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
-                ticks = ticks.wrapping_add(1);
-
-                cx.update(|cx| {
-                    // 1. Poll global hotkeys
-                    let hotkeys = coord.store.read(cx).poll_hotkeys();
-                    for hk in hotkeys {
-                        match hk {
-                            HotkeyId::Drawer => coord.toggle_drawer(None, cx),
-                            HotkeyId::PasteStack => {
-                                let should_pop = {
-                                    let s = coord.store.read(cx);
-                                    s.paste_stack().enabled && !s.paste_stack().items.is_empty()
-                                };
-                                if should_pop && coord.store.read(cx).is_drawer_open() {
-                                    let target = coord.store.read(cx).captured_target_hint();
-                                    coord.close_drawer(false, cx);
-                                    coord.store.update(cx, |s, cx| {
-                                        s.paste_next_from_stack(target, cx);
-                                    });
-                                } else {
-                                    coord.store.update(cx, |s, cx| s.handle_stack_hotkey(cx));
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. Poll Windows outside-click dismiss when drawer is open
-                    if coord.store.read(cx).is_drawer_open()
-                        && coord.store.read(cx).platform().take_outside_click_dismiss()
-                    {
-                        coord.close_drawer(true, cx);
-                    }
-
-                    // 3. Poll tray actions
-                    let tray_actions = coord
-                        .tray
-                        .borrow()
-                        .as_ref()
-                        .map(|t| t.poll_actions())
-                        .unwrap_or_default();
-                    for action in tray_actions {
-                        match action {
-                            TrayAction::ToggleDrawer { tray_bounds } => {
-                                let dismissed_recently =
-                                    coord.store.read(cx).was_recently_dismissed_externally(250);
-                                if !coord.store.read(cx).is_drawer_open() && dismissed_recently {
-                                    continue;
-                                }
-                                coord.toggle_drawer(tray_bounds, cx);
-                            }
-                            TrayAction::ToggleMonitoring => {
-                                coord
-                                    .store
-                                    .update(cx, |s, cx| s.toggle_monitoring_paused(cx));
-                                if let Some(ref tray) = *coord.tray.borrow() {
-                                    tray.set_monitoring_paused(
-                                        coord.store.read(cx).is_monitoring_paused(),
-                                    );
-                                }
-                            }
-                            TrayAction::TogglePasteStack => {
-                                coord.store.update(cx, |s, cx| s.toggle_paste_stack(cx));
-                            }
-                            TrayAction::SyncNow => {
-                                coord.store.update(cx, |s, cx| s.trigger_sync_now(cx));
-                            }
-                            TrayAction::OpenSettings => {
-                                coord.open_settings(None, cx);
-                            }
-                            TrayAction::CheckUpdates => {
-                                coord.open_settings(Some(SettingsTab::Updates), cx);
-                                coord.store.update(cx, |s, cx| s.check_updates(cx));
-                            }
-                            TrayAction::Quit => {
-                                cx.quit();
-                            }
-                        }
-                    }
-
-                    // 4. Revision sync & tray state every ~280ms
-                    if ticks.is_multiple_of(7) {
-                        coord
-                            .store
-                            .update(cx, |s, cx| s.sync_if_revision_changed(cx));
-                        if let Some(ref tray) = *coord.tray.borrow() {
-                            tray.set_monitoring_paused(coord.store.read(cx).is_monitoring_paused());
-                            tray.set_paste_stack_checked(
-                                coord.store.read(cx).paste_stack().enabled,
-                            );
-                            tray.set_sync_enabled(coord.store.read(cx).s3_config().enabled);
-                        }
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     pub fn toggle_drawer(&self, tray_bounds: Option<ScreenRect>, cx: &mut App) {
@@ -242,24 +142,13 @@ impl WindowCoordinator {
         let display_ctx = platform.active_display_context();
         let native_displays = platform.list_native_displays();
         let display_mode = self.store.read(cx).settings().display_mode_pref();
-
         let gpui_displays = cx.displays();
-        let display_infos = enrich_display_infos(&gpui_displays, &native_displays);
-
-        let target_idx =
-            resolve_target_display_index(&display_infos, display_mode, tray_bounds, &display_ctx);
-        let (display_id, drawer_rect) = match target_idx {
-            Some(idx) => {
-                let d_id = gpui_displays.get(idx).map(|d| d.id());
-                let rect = compute_drawer_bounds(display_infos[idx].visible_bounds);
-                (d_id, rect)
-            }
-            None => (None, fallback_drawer_bounds()),
-        };
-
-        let bounds = Bounds::new(
-            point(px(drawer_rect.x), px(drawer_rect.y)),
-            size(px(drawer_rect.width), px(drawer_rect.height)),
+        let (display_id, bounds) = resolve_drawer_placement(
+            &gpui_displays,
+            &native_displays,
+            display_mode,
+            tray_bounds,
+            &display_ctx,
         );
 
         let options = WindowOptions {
@@ -410,7 +299,11 @@ impl WindowCoordinator {
             return;
         }
 
-        let bounds = Bounds::centered(None, size(px(660.), px(540.)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(px(SETTINGS_WINDOW_WIDTH), px(SETTINGS_WINDOW_HEIGHT)),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
