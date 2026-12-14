@@ -165,3 +165,72 @@ fn update_pinboard_updates_single_board_preserving_item_count() {
     assert_eq!(updated.sort_order, 3);
     assert_eq!(updated.item_count, 1);
 }
+
+#[test]
+fn toggle_mask_preserves_order_survives_dedup_and_stays_searchable() {
+    let mut db = Database::open_in_memory().unwrap();
+    let a = db
+        .upsert_clip(text_record("sk-secret-token-alpha"))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let b = db.upsert_clip(text_record("public note beta")).unwrap();
+    assert!(!a.is_masked);
+
+    let masked = db.toggle_mask(&a.id).unwrap();
+    assert!(masked.is_masked);
+    assert_eq!(masked.captured_at, a.captured_at);
+    assert!(masked.updated_at > a.updated_at);
+
+    // Order by captured_at is unchanged by toggle_mask.
+    let list = db.query_items(&QueryParams::default()).unwrap().items;
+    assert_eq!(list[0].id, b.id);
+    assert_eq!(list[1].id, a.id);
+
+    // Re-capturing identical content preserves is_masked = true.
+    let deduped = db
+        .upsert_clip(text_record("sk-secret-token-alpha"))
+        .unwrap();
+    assert_eq!(deduped.id, a.id);
+    assert!(deduped.is_masked);
+
+    // Masked clips remain searchable via FTS5.
+    let found = db
+        .query_items(&QueryParams {
+            search: Some("secret-token".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(found.total, 1);
+    assert!(found.items[0].is_masked);
+
+    let unmasked = db.toggle_mask(&a.id).unwrap();
+    assert!(!unmasked.is_masked);
+}
+
+#[test]
+fn apply_remote_clip_syncs_is_masked_and_deserializes_legacy_json() {
+    let mut db = Database::open_in_memory().unwrap();
+    let clip = db.upsert_clip(text_record("api key payload")).unwrap();
+
+    // Legacy JSON without `is_masked` deserializes safely as false.
+    let mut val = serde_json::to_value(&clip).unwrap();
+    val.as_object_mut().unwrap().remove("is_masked");
+    let legacy: ClipItem = serde_json::from_value(val).unwrap();
+    assert!(!legacy.is_masked);
+
+    // Remote mask = true wins via LWW.
+    let mut remote_masked = clip.clone();
+    remote_masked.is_masked = true;
+    remote_masked.updated_at = clip.updated_at + 1000;
+    let (applied, _) = db.apply_remote_clip(&remote_masked).unwrap();
+    assert!(applied);
+    assert!(db.get_active_item(&clip.id).unwrap().unwrap().is_masked);
+
+    // Remote mask = false wins via LWW.
+    let mut remote_unmasked = remote_masked.clone();
+    remote_unmasked.is_masked = false;
+    remote_unmasked.updated_at = remote_masked.updated_at + 1000;
+    let (applied2, _) = db.apply_remote_clip(&remote_unmasked).unwrap();
+    assert!(applied2);
+    assert!(!db.get_active_item(&clip.id).unwrap().unwrap().is_masked);
+}

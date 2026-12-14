@@ -237,10 +237,35 @@ impl AppStore {
         );
     }
 
+    pub fn toggle_mask(&mut self, clip_id: String, cx: &mut Context<Self>) {
+        self.revealed_clip_ids.remove(&clip_id);
+        self.spawn_engine_task(
+            cx,
+            move |engine| engine.toggle_mask(&clip_id),
+            |store, updated, cx| {
+                let msg = if updated.is_masked {
+                    t!("status.masked").into_owned()
+                } else {
+                    t!("status.unmasked").into_owned()
+                };
+                store.set_status(msg, cx);
+                store.refresh_all(cx);
+            },
+        );
+    }
+
+    pub fn toggle_reveal_masked(&mut self, clip_id: String, cx: &mut Context<Self>) {
+        if !self.revealed_clip_ids.remove(&clip_id) {
+            self.revealed_clip_ids.insert(clip_id);
+        }
+        cx.notify();
+    }
+
     pub fn delete_clip(&mut self, clip_id: String, cx: &mut Context<Self>) {
         if self.preview_clip_id.as_deref() == Some(clip_id.as_str()) {
             self.preview_clip_id = None;
         }
+        self.revealed_clip_ids.remove(&clip_id);
         self.spawn_engine_task(
             cx,
             move |engine| engine.delete_item(&clip_id),

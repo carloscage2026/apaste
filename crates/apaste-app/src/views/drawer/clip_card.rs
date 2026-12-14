@@ -1,3 +1,4 @@
+use super::masking::{masked_display_label, render_masked_card_body, render_revealed_banner};
 use super::{
     ActiveContextMenu, CARD_GAP, CARD_HEIGHT, CARD_WIDTH, ClipDragPayload, ContextMenuTarget,
     DragBadgeView, DrawerView,
@@ -25,12 +26,17 @@ impl DrawerView {
         clip: &ClipItem,
         selected: bool,
         is_editing: bool,
+        visually_masked: bool,
         active_board: &str,
         colors: &ApasteColors,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let header = self.render_card_header(clip, is_editing, colors, cx);
-        let body = self.render_clip_body(clip, colors, cx);
+        let body = if visually_masked {
+            render_masked_card_body(&clip.id, self.store.clone(), colors)
+        } else {
+            self.render_clip_body(clip, colors, cx)
+        };
         let footer = self.render_card_footer(index, clip, active_board, colors);
 
         let clip_id_click = clip.id.clone();
@@ -39,11 +45,13 @@ impl DrawerView {
             clip_id: clip.id.clone(),
             source_pinboard_id: active_board.to_owned(),
         };
-        let drag_label = SharedString::from(
+        let drag_label = SharedString::from(if visually_masked {
+            masked_display_label(clip)
+        } else {
             clip.custom_title
                 .clone()
-                .unwrap_or_else(|| clip.title.clone()),
-        );
+                .unwrap_or_else(|| clip.title.clone())
+        });
 
         div()
             .id(SharedString::from(format!("clip-card-{}", clip.id)))
@@ -223,6 +231,9 @@ impl DrawerView {
         if clip.is_pinned {
             row1_left = row1_left.child(div().text_xs().text_color(header_fg).child("★"));
         }
+        if clip.is_masked {
+            row1_left = row1_left.child(div().text_xs().text_color(header_fg).child("⊘"));
+        }
 
         header = header.child(
             div()
@@ -263,9 +274,11 @@ impl DrawerView {
         colors: &ApasteColors,
     ) -> Div {
         let metric = format_clip_metric(clip);
+        let store_mask = self.store.clone();
         let store_pin = self.store.clone();
         let store_prev = self.store.clone();
         let store_del = self.store.clone();
+        let clip_id_mask = clip.id.clone();
         let clip_id_pin = clip.id.clone();
         let clip_id_prev = clip.id.clone();
         let clip_id_del = clip.id.clone();
@@ -277,6 +290,27 @@ impl DrawerView {
             .items_center()
             .gap(px(4.))
             .flex_shrink_0()
+            .child(
+                card_icon_button(
+                    SharedString::from(format!("card-mask-{}", clip.id)),
+                    22.0,
+                    if clip.is_masked {
+                        colors.primary
+                    } else {
+                        colors.muted_foreground
+                    },
+                )
+                .debug_selector({
+                    let id = clip.id.clone();
+                    move || format!("card-mask-{id}")
+                })
+                .hover(|s| s.bg(colors.accent))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    store_mask.update(cx, |s, cx| s.toggle_mask(clip_id_mask.clone(), cx));
+                })
+                .child("⊘"),
+            )
             .child(
                 card_icon_button(
                     SharedString::from(format!("card-pin-{}", clip.id)),
@@ -362,6 +396,11 @@ impl DrawerView {
             .flex()
             .flex_col()
             .gap(px(4.));
+
+        if clip.is_masked {
+            container =
+                container.child(render_revealed_banner(&clip.id, self.store.clone(), colors));
+        }
 
         match clip.item_type {
             ClipType::Color => {
@@ -576,6 +615,7 @@ mod tests {
             source_app_icon: None,
             source_accent: None,
             is_pinned: false,
+            is_masked: false,
             use_count: 1,
             created_at: 0,
             captured_at: 0,

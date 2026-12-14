@@ -208,6 +208,22 @@ impl Database {
             .ok_or_else(|| CoreError::NotFound(format!("clip {id}")))
     }
 
+    pub fn toggle_mask(&mut self, id: &str) -> Result<ClipItem> {
+        let ts = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE clip_items
+             SET is_masked = CASE WHEN is_masked = 0 THEN 1 ELSE 0 END,
+                 updated_at = MAX(updated_at + 1, ?1)
+             WHERE id = ?2 AND deleted_at IS NULL",
+            params![ts, id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("clip {id}")));
+        }
+        self.get_item(id)?
+            .ok_or_else(|| CoreError::NotFound(format!("clip {id}")))
+    }
+
     pub fn mark_used(&mut self, id: &str) -> Result<()> {
         let ts = now_ms();
         self.conn.execute(

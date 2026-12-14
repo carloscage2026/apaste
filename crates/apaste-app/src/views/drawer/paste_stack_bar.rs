@@ -1,4 +1,5 @@
 use super::DrawerView;
+use super::masking::masked_display_label;
 use crate::theme::ApasteColors;
 use crate::ui::{BadgeKind, ButtonKind, action_button, badge_el};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -38,6 +39,11 @@ impl DrawerView {
         } else {
             for (idx, item) in stack.items.iter().enumerate() {
                 let store_rm = self.store.clone();
+                let item_label = if self.store.read(cx).is_clip_visually_masked(item) {
+                    masked_display_label(item)
+                } else {
+                    item.title.clone()
+                };
                 center = center.child(
                     div()
                         .flex()
@@ -59,7 +65,7 @@ impl DrawerView {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors.secondary_foreground)
-                                .child(item.title.clone()),
+                                .child(item_label),
                         )
                         .child(
                             div()

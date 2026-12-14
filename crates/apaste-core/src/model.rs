@@ -99,6 +99,8 @@ pub struct ClipItem {
     pub source_accent: Option<String>,
     #[serde(default)]
     pub is_pinned: bool,
+    #[serde(default)]
+    pub is_masked: bool,
     #[serde(default = "default_use_count")]
     pub use_count: u64,
     pub created_at: i64,

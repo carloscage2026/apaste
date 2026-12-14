@@ -61,6 +61,7 @@ impl DrawerView {
             .iter()
             .find(|c| c.id == clip_id)?
             .clone();
+        let is_revealed = self.store.read(cx).is_clip_revealed(&clip.id);
         let pinboards = self.store.read(cx).pinboards().to_vec();
         let active_board = self.store.read(cx).active_pinboard_id().to_owned();
 
@@ -82,8 +83,26 @@ impl DrawerView {
                     t!("card.pin").into_owned()
                 },
             ),
-            ("stack", t!("card.addToStack").into_owned()),
+            (
+                "mask",
+                if clip.is_masked {
+                    t!("card.unmask").into_owned()
+                } else {
+                    t!("card.mask").into_owned()
+                },
+            ),
         ]);
+        if clip.is_masked {
+            items.push((
+                "toggle_reveal",
+                if is_revealed {
+                    t!("card.hide").into_owned()
+                } else {
+                    t!("card.reveal").into_owned()
+                },
+            ));
+        }
+        items.push(("stack", t!("card.addToStack").into_owned()));
 
         for (action, label) in items {
             let cid = clip.id.clone();
@@ -121,6 +140,16 @@ impl DrawerView {
                         }
                         "pin" => {
                             this.store.update(cx, |s, cx| s.toggle_pin(cid.clone(), cx));
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        "mask" => {
+                            this.store
+                                .update(cx, |s, cx| s.toggle_mask(cid.clone(), cx));
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        "toggle_reveal" => {
+                            this.store
+                                .update(cx, |s, cx| s.toggle_reveal_masked(cid.clone(), cx));
                             window.focus(&this.focus_handle, cx);
                         }
                         "stack" => {

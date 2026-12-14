@@ -21,6 +21,7 @@ use apaste_platform::{
 };
 use gpui_kit::*;
 use rust_i18n::t;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -72,6 +73,7 @@ pub struct AppStore {
     // Inline rename & modals
     pub(super) editing_clip_id: Option<String>,
     pub(super) preview_clip_id: Option<String>,
+    pub(super) revealed_clip_ids: HashSet<String>,
     pub(super) pinboard_dialog: Option<PinboardDialogMode>,
     pub(super) deleting_pinboard: Option<Pinboard>,
 
@@ -142,6 +144,7 @@ impl AppStore {
             monitoring_paused,
             editing_clip_id: None,
             preview_clip_id: None,
+            revealed_clip_ids: HashSet::new(),
             pinboard_dialog: None,
             deleting_pinboard: None,
             paste_stack,
@@ -286,6 +289,14 @@ impl AppStore {
         self.preview_clip_id.is_some()
     }
 
+    pub fn is_clip_revealed(&self, clip_id: &str) -> bool {
+        self.revealed_clip_ids.contains(clip_id)
+    }
+
+    pub fn is_clip_visually_masked(&self, clip: &ClipItem) -> bool {
+        clip.is_masked && !self.revealed_clip_ids.contains(&clip.id)
+    }
+
     pub fn pinboard_dialog(&self) -> Option<&PinboardDialogMode> {
         self.pinboard_dialog.as_ref()
     }
@@ -368,6 +379,7 @@ impl AppStore {
     pub fn mark_drawer_opened(&mut self, target_hint: Option<String>, cx: &mut Context<Self>) {
         self.drawer_open = true;
         self.captured_target_hint = target_hint;
+        self.revealed_clip_ids.clear();
         self.selected_index = 0;
         self.scroll_to_latest_seq = self.scroll_to_latest_seq.wrapping_add(1);
         self.refresh_all(cx);
@@ -380,6 +392,7 @@ impl AppStore {
         self.deleting_pinboard = None;
         self.preview_clip_id = None;
         self.editing_clip_id = None;
+        self.revealed_clip_ids.clear();
         self.captured_target_hint = None;
         if external {
             self.last_external_dismiss = Some(Instant::now());

@@ -95,6 +95,20 @@ impl DrawerView {
             return;
         }
 
+        // Cmd/Ctrl+Shift+M toggles masking on the selected clip
+        if cmd_or_ctrl
+            && mods.shift
+            && !mods.alt
+            && !blocking_input
+            && key.eq_ignore_ascii_case("m")
+        {
+            cx.stop_propagation();
+            if let Some(clip_id) = self.store.read(cx).selected_clip().map(|c| c.id.clone()) {
+                self.store.update(cx, |s, cx| s.toggle_mask(clip_id, cx));
+            }
+            return;
+        }
+
         // Cmd/Ctrl+1..9 quick paste
         if cmd_or_ctrl
             && !mods.shift

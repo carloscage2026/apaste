@@ -119,11 +119,14 @@ impl DrawerView {
                             .map(|(offset, clip)| {
                                 let idx = range.start + offset;
                                 let is_ed = editing_id.as_deref() == Some(clip.id.as_str());
+                                let visually_masked =
+                                    view.store.read(cx).is_clip_visually_masked(clip);
                                 view.render_clip_card(
                                     idx,
                                     clip,
                                     idx == selected_idx,
                                     is_ed,
+                                    visually_masked,
                                     &active_board,
                                     &colors,
                                     cx,

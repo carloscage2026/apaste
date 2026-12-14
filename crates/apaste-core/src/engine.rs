@@ -287,6 +287,12 @@ impl CoreEngine {
         Ok(item)
     }
 
+    pub fn toggle_mask(&self, id: &str) -> Result<ClipItem> {
+        let item = self.lock_db()?.toggle_mask(id)?;
+        self.bump_revision();
+        Ok(item)
+    }
+
     pub fn mark_used(&self, id: &str) -> Result<()> {
         self.lock_db()?.mark_used(id)?;
         self.bump_revision();

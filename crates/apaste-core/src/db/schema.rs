@@ -28,6 +28,9 @@ impl Database {
         if current_version < 3 {
             self.apply_v3()?;
         }
+        if current_version < 4 {
+            self.apply_v4()?;
+        }
         self.ensure_narrow_fts_update_trigger()?;
         Ok(())
     }
@@ -188,6 +191,23 @@ impl Database {
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+            params![now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn apply_v4(&mut self) -> Result<()> {
+        let has_is_masked = self.table_has_column("clip_items", "is_masked")?;
+
+        let tx = self.conn.transaction()?;
+        if !has_is_masked {
+            tx.execute_batch(
+                "ALTER TABLE clip_items ADD COLUMN is_masked INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?1)",
             params![now_ms()],
         )?;
         tx.commit()?;

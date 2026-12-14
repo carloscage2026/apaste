@@ -328,6 +328,7 @@ mod tests {
             source_app_icon: None,
             source_accent: None,
             is_pinned: false,
+            is_masked: false,
             use_count: 0,
             created_at: 0,
             captured_at: 0,

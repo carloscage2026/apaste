@@ -210,6 +210,11 @@ impl Database {
             } else {
                 remote.is_pinned
             };
+            let merged_masked = if remote.deleted_at.is_some() {
+                false
+            } else {
+                remote.is_masked
+            };
             let merged_use_count = remote.use_count.max(local.use_count);
             let merged_created = remote.created_at.min(local.created_at);
             let merged_captured = remote_captured.max(local.captured_at);
@@ -231,13 +236,14 @@ impl Database {
                      source_app_icon = COALESCE(?12, source_app_icon),
                      source_accent = COALESCE(?13, source_accent),
                      is_pinned = ?14,
-                     use_count = ?15,
-                     created_at = ?16,
-                     captured_at = ?17,
-                     updated_at = ?18,
-                     last_used_at = COALESCE(?19, last_used_at),
-                     deleted_at = ?20
-                 WHERE id = ?21",
+                     is_masked = ?15,
+                     use_count = ?16,
+                     created_at = ?17,
+                     captured_at = ?18,
+                     updated_at = ?19,
+                     last_used_at = COALESCE(?20, last_used_at),
+                     deleted_at = ?21
+                 WHERE id = ?22",
                 params![
                     remote.content_hash,
                     remote.item_type.as_str(),
@@ -253,6 +259,7 @@ impl Database {
                     remote.source_app_icon,
                     remote.source_accent,
                     i64::from(merged_pinned),
+                    i64::from(merged_masked),
                     merged_use_count as i64,
                     merged_created,
                     merged_captured,
@@ -279,13 +286,13 @@ impl Database {
                 "INSERT INTO clip_items (
                     id, content_hash, item_type, title, custom_title, plain_text, rich_content,
                     blob_path, thumb_path, metadata_json, source_app_id, source_app_name,
-                    source_app_icon, source_accent, is_pinned, use_count, created_at,
+                    source_app_icon, source_accent, is_pinned, is_masked, use_count, created_at,
                     captured_at, updated_at, last_used_at, deleted_at
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20, ?21
+                    ?13, ?14, ?15, ?16, ?17, ?18,
+                    ?19, ?20, ?21, ?22
                 )",
                 params![
                     remote.id,
@@ -303,6 +310,7 @@ impl Database {
                     remote.source_app_icon,
                     remote.source_accent,
                     i64::from(remote.is_pinned),
+                    i64::from(remote.is_masked),
                     remote.use_count as i64,
                     remote.created_at,
                     remote_captured,

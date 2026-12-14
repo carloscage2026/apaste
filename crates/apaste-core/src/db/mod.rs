@@ -33,7 +33,7 @@ pub struct NewClipRecord {
     pub is_pinned: bool,
 }
 
-/// SQLite + FTS5 persistence store with v1–v3 schema compatibility.
+/// SQLite + FTS5 persistence store with v1–v4 schema compatibility.
 pub struct Database {
     pub(super) conn: Connection,
 }
@@ -41,15 +41,15 @@ pub struct Database {
 pub(super) const CLIP_SELECT_COLUMNS: &str = "\
     id, content_hash, item_type, title, custom_title, plain_text, rich_content, \
     blob_path, thumb_path, metadata_json, source_app_id, source_app_name, \
-    source_app_icon, source_accent, is_pinned, use_count, created_at, \
+    source_app_icon, source_accent, is_pinned, is_masked, use_count, created_at, \
     captured_at, updated_at, last_used_at, deleted_at";
 
 pub(super) const CLIP_SELECT_COLUMNS_ALIASED: &str = "\
     c.id, c.content_hash, c.item_type, c.title, c.custom_title, c.plain_text, \
     c.rich_content, c.blob_path, c.thumb_path, c.metadata_json, c.source_app_id, \
     c.source_app_name, c.source_app_icon, c.source_accent, c.is_pinned, \
-    c.use_count, c.created_at, c.captured_at, c.updated_at, c.last_used_at, \
-    c.deleted_at";
+    c.is_masked, c.use_count, c.created_at, c.captured_at, c.updated_at, \
+    c.last_used_at, c.deleted_at";
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
@@ -128,10 +128,11 @@ pub(super) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip
     let metadata_json: String = row.get(9)?;
     let metadata: ClipMetadata = serde_json::from_str(&metadata_json).unwrap_or_default();
     let is_pinned: i64 = row.get(14)?;
-    let use_count: i64 = row.get(15)?;
-    let created_at: i64 = row.get(16)?;
-    let captured_at: i64 = row.get(17)?;
-    let updated_at: i64 = row.get(18)?;
+    let is_masked: i64 = row.get(15)?;
+    let use_count: i64 = row.get(16)?;
+    let created_at: i64 = row.get(17)?;
+    let captured_at: i64 = row.get(18)?;
+    let updated_at: i64 = row.get(19)?;
 
     Ok(ClipItem {
         id: row.get(0)?,
@@ -149,6 +150,7 @@ pub(super) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip
         source_app_icon: row.get(12)?,
         source_accent: row.get(13)?,
         is_pinned: is_pinned != 0,
+        is_masked: is_masked != 0,
         use_count: use_count.max(0) as u64,
         created_at,
         captured_at: if captured_at > 0 {
@@ -157,8 +159,8 @@ pub(super) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip
             updated_at
         },
         updated_at,
-        last_used_at: row.get(19)?,
-        deleted_at: row.get(20)?,
+        last_used_at: row.get(20)?,
+        deleted_at: row.get(21)?,
         pinboard_ids: Vec::new(),
     })
 }

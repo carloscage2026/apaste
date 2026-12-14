@@ -58,6 +58,12 @@
     "copy": "Copy",
     "pin": "Pin",
     "unpin": "Unpin",
+    "mask": "Mask Content",
+    "unmask": "Unmask Content",
+    "maskedBadge": "Masked",
+    "maskedPlaceholder": "Content is masked",
+    "reveal": "Reveal",
+    "hide": "Hide",
     "addToStack": "Add to Paste Stack",
     "addToPinboard": "Add to Pinboard",
     "removeFromPinboard": "Remove from Pinboard",
@@ -89,7 +95,8 @@
     "createdAt": "Captured",
     "size": "Size",
     "copyPlain": "Copy Plain Text",
-    "pasteNow": "Paste Now"
+    "pasteNow": "Paste Now",
+    "maskedDescription": "This clip is masked. Reveal it temporarily below; it will re-mask automatically when the drawer closes."
   },
   "settings": {
     "title": "Settings",
@@ -211,6 +218,8 @@
     "historyCleared": "Cleared %{count} clips",
     "renamed": "Clip name saved",
     "nameCleared": "Clip name cleared",
+    "masked": "Clip masked",
+    "unmasked": "Clip unmasked",
     "addedToPinboard": "Added to %{name}",
     "movedToPinboard": "Moved to %{name}",
     "removedFromPinboard": "Removed from Pinboard",

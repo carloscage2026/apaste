@@ -585,3 +585,110 @@ fn windows_app_icon_ico_is_valid_multi_size() {
         );
     }
 }
+
+#[gpui_kit::test]
+fn clip_masking_shortcut_reveal_preview_and_auto_remask_on_close(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let tmp = TempDir::new().unwrap();
+    let engine = CoreEngine::open(Some(tmp.path().to_path_buf())).unwrap();
+    let clip = engine
+        .ingest_snapshot(ClipboardSnapshot {
+            plain_text: Some("sk-live-secret-token-999".to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+
+    let platform = Arc::new(PlatformService::new());
+    let store = cx.new(|_| AppStore::new(Arc::clone(&engine), platform));
+    let store_view = store.clone();
+    let (_view, cx) = cx.add_window_view(move |window, cx| {
+        let callbacks = DrawerCallbacks {
+            on_open_settings: Rc::new(|_, _, _| {}),
+            on_close_drawer: Rc::new(|_, _, _| {}),
+        };
+        DrawerView::new(store_view, callbacks, window, cx)
+    });
+    cx.run_until_parked();
+
+    let masked_body_sel: &'static str =
+        Box::leak(format!("clip-masked-body-{}", clip.id).into_boxed_str());
+    let reveal_sel: &'static str = Box::leak(format!("card-reveal-{}", clip.id).into_boxed_str());
+    let hide_sel: &'static str = Box::leak(format!("card-hide-{}", clip.id).into_boxed_str());
+    let preview_masked_sel: &'static str =
+        Box::leak(format!("preview-masked-body-{}", clip.id).into_boxed_str());
+
+    // Initially unmasked.
+    assert!(cx.debug_bounds(masked_body_sel).is_none());
+
+    // 1. Toggle mask via Ctrl/Cmd+Shift+M.
+    let mask_shortcut = if cfg!(target_os = "macos") {
+        "cmd-shift-m"
+    } else {
+        "ctrl-shift-m"
+    };
+    cx.simulate_keystrokes(mask_shortcut);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = store.read(cx);
+        assert!(s.clips()[0].is_masked);
+        assert!(s.is_clip_visually_masked(&s.clips()[0]));
+    });
+    assert!(
+        cx.debug_bounds(masked_body_sel).is_some(),
+        "masked card should render privacy veil"
+    );
+
+    // 2. Click reveal button on card -> temporarily shows content and hide button.
+    let reveal_btn = cx
+        .debug_bounds(reveal_sel)
+        .expect("card reveal button rendered");
+    cx.simulate_click(reveal_btn.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(masked_body_sel).is_none());
+    let hide_btn = cx
+        .debug_bounds(hide_sel)
+        .expect("card hide button rendered while revealed");
+
+    // 3. Click hide button -> re-masks immediately.
+    cx.simulate_click(hide_btn.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(masked_body_sel).is_some());
+
+    // 4. Open Quick Preview -> masked by default, reveal toggle works.
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(preview_masked_sel).is_some(),
+        "quick preview should mask content by default"
+    );
+    let preview_toggle = cx
+        .debug_bounds("preview-toggle-reveal")
+        .expect("preview reveal toggle rendered");
+    cx.simulate_click(preview_toggle.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(preview_masked_sel).is_none());
+
+    // 5. Closing drawer automatically clears temporary reveal state.
+    cx.update(|_window, cx| {
+        store.update(cx, |s, cx| s.mark_drawer_closed(false, cx));
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = store.read(cx);
+        assert!(!s.is_clip_revealed(&clip.id));
+        assert!(s.is_clip_visually_masked(&s.clips()[0]));
+    });
+
+    // 6. Pasting a masked clip still outputs its original plain text payload.
+    let payload = apaste_platform::build_paste_payload(
+        &engine.get_active_item(&clip.id).unwrap().unwrap(),
+        engine.media(),
+        false,
+    )
+    .expect("masked clip still has pasteable payload");
+    match payload {
+        apaste_platform::PastePayload::Text(text) => assert_eq!(text, "sk-live-secret-token-999"),
+        other => panic!("expected PastePayload::Text, got {other:?}"),
+    }
+}

@@ -1,5 +1,6 @@
 use super::DrawerView;
 use super::dialogs::{modal_backdrop, modal_panel};
+use super::masking::{masked_display_label, render_masked_preview_body};
 use crate::formatters::{clip_type_label, format_absolute_time, format_byte_size};
 use crate::theme::{ApasteColors, parse_hex_color};
 use crate::ui::{BadgeKind, ButtonKind, action_button, badge_el};
@@ -16,13 +17,17 @@ impl DrawerView {
         colors: &ApasteColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = clip
-            .custom_title
-            .clone()
-            .unwrap_or_else(|| clip.title.clone());
+        let visually_masked = self.store.read(cx).is_clip_visually_masked(clip);
+        let title = if visually_masked {
+            masked_display_label(clip)
+        } else {
+            clip.custom_title
+                .clone()
+                .unwrap_or_else(|| clip.title.clone())
+        };
         let meta = render_preview_meta(clip, colors);
-        let content_box = self.render_preview_content(clip, colors, cx);
-        let footer = self.render_preview_footer(clip, colors, cx);
+        let content_box = self.render_preview_content(clip, visually_masked, colors, cx);
+        let footer = self.render_preview_footer(clip, visually_masked, colors, cx);
 
         modal_backdrop(
             "preview-backdrop",
@@ -69,21 +74,14 @@ impl DrawerView {
     fn render_preview_content(
         &self,
         clip: &ClipItem,
+        visually_masked: bool,
         colors: &ApasteColors,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        div()
-            .id("preview-content-scroll")
-            .w_full()
-            .flex_1()
-            .min_h(px(100.))
-            .max_h(px(160.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.surface)
-            .p(px(10.))
-            .child(match clip.item_type {
+        let inner = if visually_masked {
+            render_masked_preview_body(&clip.id, self.store.clone(), colors)
+        } else {
+            match clip.item_type {
                 ClipType::Color => {
                     let hex = clip.metadata.color_hex.as_deref().unwrap_or("#2563EB");
                     let swatch = parse_hex_color(hex).unwrap_or(colors.primary);
@@ -131,24 +129,42 @@ impl DrawerView {
                         .clone()
                         .unwrap_or_else(|| clip.title.clone()),
                 ),
-            })
+            }
+        };
+
+        div()
+            .id("preview-content-scroll")
+            .w_full()
+            .flex_1()
+            .min_h(px(100.))
+            .max_h(px(160.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .p(px(10.))
+            .child(inner)
             .overflow_y_scrollbar()
     }
 
     fn render_preview_footer(
         &self,
         clip: &ClipItem,
+        visually_masked: bool,
         colors: &ApasteColors,
         cx: &mut Context<Self>,
     ) -> Div {
         let store_stack = self.store.clone();
         let store_copy_plain = self.store.clone();
+        let store_reveal = self.store.clone();
         let cid_stack = clip.id.clone();
         let cid_rename = clip.id.clone();
         let cid_copy_plain = clip.id.clone();
+        let cid_reveal = clip.id.clone();
         let cid_plain = clip.id.clone();
         let cid_paste = clip.id.clone();
         let is_image = clip.item_type == ClipType::Image;
+        let is_masked = clip.is_masked;
         let rename_init = clip.custom_title.clone().unwrap_or_default();
 
         div()
@@ -196,6 +212,27 @@ impl DrawerView {
                             },
                         )),
                     )
+                    .when(is_masked, |d| {
+                        d.child(
+                            action_button(
+                                "preview-toggle-reveal",
+                                if visually_masked {
+                                    t!("card.reveal").into_owned()
+                                } else {
+                                    t!("card.hide").into_owned()
+                                },
+                                ButtonKind::Secondary,
+                                false,
+                                colors,
+                            )
+                            .debug_selector(|| "preview-toggle-reveal".to_owned())
+                            .on_click(move |_, _, cx| {
+                                store_reveal.update(cx, |s, cx| {
+                                    s.toggle_reveal_masked(cid_reveal.clone(), cx);
+                                });
+                            }),
+                        )
+                    })
                     .when(!is_image, |d| {
                         d.child(
                             action_button(

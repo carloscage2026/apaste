@@ -4,6 +4,7 @@ mod context_menu;
 mod dialogs;
 mod header;
 mod keyboard;
+mod masking;
 mod paste_stack_bar;
 mod quick_preview;
 

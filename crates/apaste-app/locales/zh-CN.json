@@ -58,6 +58,12 @@
     "copy": "复制",
     "pin": "固定",
     "unpin": "取消固定",
+    "mask": "打码遮蔽",
+    "unmask": "取消打码遮蔽",
+    "maskedBadge": "已打码",
+    "maskedPlaceholder": "内容已打码遮蔽",
+    "reveal": "临时查看",
+    "hide": "重新遮蔽",
     "addToStack": "加入粘贴栈",
     "addToPinboard": "添加到看板",
     "removeFromPinboard": "从看板移除",
@@ -89,7 +95,8 @@
     "createdAt": "采集时间",
     "size": "大小",
     "copyPlain": "复制为纯文本",
-    "pasteNow": "立即粘贴"
+    "pasteNow": "立即粘贴",
+    "maskedDescription": "此剪贴记录已打码遮蔽。点击下方按钮可临时查看，关闭抽屉后自动恢复遮蔽。"
   },
   "settings": {
     "title": "设置",
@@ -211,6 +218,8 @@
     "historyCleared": "已清除 %{count} 条记录",
     "renamed": "已保存名称",
     "nameCleared": "已清除名称",
+    "masked": "已开启打码遮蔽",
+    "unmasked": "已取消打码遮蔽",
     "addedToPinboard": "已添加到「%{name}」",
     "movedToPinboard": "已移动到「%{name}」",
     "removedFromPinboard": "已从看板移除",
