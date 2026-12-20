@@ -4,6 +4,7 @@ mod clipboard;
 mod display;
 mod focus;
 mod hooks;
+pub(crate) mod run_key;
 
 use crate::display::{ActiveDisplayContext, NativeDisplayHint};
 use crate::error::Result;

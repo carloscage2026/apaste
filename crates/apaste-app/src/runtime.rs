@@ -4,6 +4,7 @@ use crate::windows::WindowCoordinator;
 use apaste_core::CoreEngine;
 use apaste_core::updater;
 use apaste_platform::PlatformService;
+use apaste_platform::autostart;
 use apaste_platform::single_instance::InstanceGuard;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -60,6 +61,7 @@ fn bootstrap() -> Option<BootstrapContext> {
 
     tracing::info!("aPaste v{} starting", env!("CARGO_PKG_VERSION"));
     cleanup_previous_update_artifacts(&engine);
+    migrate_autostart_entry();
     start_clipboard_ingestion(&engine, &platform);
 
     Some(BootstrapContext {
@@ -80,6 +82,22 @@ fn cleanup_previous_update_artifacts(engine: &CoreEngine) {
         &engine.data_dir().join("updates"),
         &updater::effective_current_version(env!("CARGO_PKG_VERSION")),
     );
+}
+
+/// Bring a login entry from an earlier version up to date so that it starts silently (see
+/// `autostart::migrate_launch_at_login`). Runs after the single-instance lock is held, on its own
+/// thread like the other system I/O at startup.
+fn migrate_autostart_entry() {
+    let spawned = std::thread::Builder::new()
+        .name("apaste-autostart-migrate".to_owned())
+        .spawn(|| {
+            if let Err(err) = autostart::migrate_launch_at_login() {
+                tracing::warn!("login entry migration failed: {err}");
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!("login entry migration thread failed to start: {err}");
+    }
 }
 
 /// Start OS clipboard watcher feeding directly into `CoreEngine` off the UI thread.
@@ -170,6 +188,11 @@ pub fn run() {
         platform,
     } = ctx;
 
+    let launched_by_autostart = autostart::launched_by_autostart();
+    if launched_by_autostart {
+        tracing::info!("started from the login entry; staying in the tray");
+    }
+
     // The drawer is often the only window; closing it must not quit the tray-resident app.
     // Quit only through the tray menu (`cx.quit()`).
     gpui_kit::application()
@@ -191,7 +214,10 @@ pub fn run() {
             start_update_check_scheduler(store.clone(), cx);
             register_quit_update_hook(store, cx);
 
-            // Open drawer once on initial launch so the user gets immediate visual feedback.
-            coordinator.open_drawer(None, cx);
+            // A manual launch opens the drawer once so the user gets immediate visual feedback.
+            // A login launch stays in the tray until the hotkey or the tray icon summons it.
+            if !launched_by_autostart {
+                coordinator.open_drawer(None, cx);
+            }
         });
 }

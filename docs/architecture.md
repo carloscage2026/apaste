@@ -15,7 +15,7 @@ aPaste 采用纯 Rust 三层 Cargo Workspace 单向分层架构（`apaste-app` -
   - `store.rs`：通过 GPUI `Entity<AppStore>` 暴露只读访问器与异步 Action，所有 SQLite / 媒体 / S3 / 平台 I/O 均在后台执行器完成，严禁阻塞 UI 线程。
 - **跨平台原生集成层（`crates/apaste-platform`）**：
   - 所有 OS API 调用严格隔离在 `windows.rs` / `macos.rs` / `linux.rs` 并以 `#[cfg(target_os = "...")]` 条件编译，不依赖 SQLite 或 `gpui-kit`。
-  - 提供剪贴板监听与多格式读写（`codecs.rs` 含 `CF_DIB` ↔ PNG 与 `CF_HTML` 编解码）、隐私格式检查、全局热键与低级钩子（`hotkey.rs` / `keycodes.rs`）、前台焦点跟踪还原与 Direct Paste、多屏 DPI 枚举、系统托盘（`tray.rs`）、单实例锁（`single_instance.rs`）与开机自启（`autostart.rs`）。
+  - 提供剪贴板监听与多格式读写（`codecs.rs` 含 `CF_DIB` ↔ PNG 与 `CF_HTML` 编解码）、隐私格式检查、全局热键与低级钩子（`hotkey.rs` / `keycodes.rs`）、前台焦点跟踪还原与 Direct Paste、多屏 DPI 枚举、系统托盘（`tray.rs`）、单实例锁（`single_instance.rs`）与开机自启（`autostart.rs`：自启项带 `--minimized` 注册，登录启动只驻留托盘、不呼出抽屉；Windows 下由 `windows/run_key.rs` 迁移旧版自启项）。
 - **核心领域引擎层（`crates/apaste-core`）**：
   - 零 GUI、零 OS 窗口/钩子依赖；封装 `db`（SQLite WAL + FTS5 trigram）、`media`（内容寻址媒体存储与缩略图）、`classifier`（内容分类与元数据提取）、`privacy`（黑名单匹配）、`stack`（FIFO Paste Stack）、`sync`（S3 `APST` v1 加密云同步）与 `updater`（Ed25519 签名更新校验）。
 
